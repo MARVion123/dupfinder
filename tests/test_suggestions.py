@@ -203,7 +203,8 @@ def main() -> int:
             scan = make_scan(db, [[("/v/a.mp4", 9, now), ("/v/b.mp4", 9, now)]], kind=kind)
             advisor = ai.AIEngine.__new__(ai.AIEngine)
             advisor.db, advisor.config = db, {
-                "ai_max_groups": 9, "ai_model": "", "ai_effort": ""}
+                "ai_max_groups": 9, "ai_model": "", "ai_effort": "",
+                "keep_prefers": "oldest"}
             batch = advisor._collect(scan, None)
             say = SimpleNamespace
             answer = say(stop_reason="end_turn", parsed_output=say(suggestions=[say(
