@@ -47,8 +47,10 @@ suggest the files may be intentionally different versions (different resolution,
 draft vs final, per-year archives, backups of a live folder).
   - Never propose deleting every copy in a group.
   - Treat anything under a path containing "backup", "archive", "snapshot", \
-"time machine", "versions" as intentional redundancy: keep it, delete the other \
-copy instead, or mark review.
+"time machine", "versions" as intentional redundancy. Never mark it "delete"; \
+mark it "review". Never choose it as keep_path while the group has a copy \
+outside such a path: that copy is the original, and keeping the backup instead \
+would delete it.
   - A group of exact duplicates (similarity 100) that differ only in folder is \
 usually safe to deduplicate.
 
@@ -266,6 +268,30 @@ def heuristic_suggestions(db, scan_id: int, group_ids=None, prefer="oldest") -> 
     for i in range(0, len(pending), SUGGEST_CHUNK):
         db.executemany(sql, pending[i:i + SUGGEST_CHUNK])
     return len(pending)
+
+
+def _guard_backups(files, verdicts) -> None:
+    """Hold the model to the backup rule the local engine follows.
+
+    A backup copy is never offered for deletion. And if only backup copies
+    would be kept, nothing outside them is offered either: that would delete
+    the original and leave the redundant copy. Both become "review", so the
+    decision stays with the user. The prompt asks for this; a prompt is not a
+    guarantee.
+    """
+    backups = {str(f["id"]) for f in files if PROTECTED_DIRS.search(f["path"].lower())}
+    original_kept = any(v["action"] == "keep" and fid not in backups
+                        for fid, v in verdicts.items())
+    for fid, verdict in verdicts.items():
+        if verdict["action"] != "delete":
+            continue
+        if fid in backups:
+            verdict.update(action="review", reason=(
+                "Lives under a backup/archive path - redundancy may be intentional."))
+        elif backups and not original_kept:
+            verdict.update(action="review", reason=(
+                "The only copy suggested to keep is a backup - confirm this is "
+                "not the original."))
 
 
 # --------------------------------------------------------------------------
@@ -533,6 +559,7 @@ class AIEngine:
                     "action": "keep",
                     "reason": "Kept automatically - a group must retain one copy.",
                 }
+            _guard_backups(group["files"], verdicts)
             keep_file_id = path_to_id.get(suggestion.keep_path)
             self.db.execute(
                 """INSERT INTO suggestions(group_id,scan_id,source,keep_file_id,
