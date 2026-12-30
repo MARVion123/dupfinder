@@ -102,7 +102,7 @@ def cmd_scan(args, config):
     if not args.no_suggest:
         from .ai import heuristic_suggestions
 
-        written = heuristic_suggestions(db, scan_id)
+        written = heuristic_suggestions(db, scan_id, prefer=config["keep_prefers"])
         print("  suggestions written for %d groups" % written)
     print("  browse the results with:  python3 -m dupfinder report --scan %d" % scan_id)
     return 0

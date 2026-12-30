@@ -55,6 +55,9 @@ jobs:
         # every unit test passed and the scan died on the first file.
         run: python3 tests/test_scan_end_to_end.py
 
+      - name: Which copy survives, for the AI and for the command line
+        run: python3 tests/test_keep_rules.py
+
       - name: Pillow, which two of the tests need
         # Optional for the tool, required by the tests that exercise the
         # perceptual and video hashes. Without it they abort on an assertion

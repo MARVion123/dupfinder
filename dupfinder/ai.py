@@ -64,8 +64,10 @@ suggest the files may be intentionally different versions (different resolution,
 draft vs final, per-year archives, backups of a live folder).
   - Never propose deleting every copy in a group.
   - Treat anything under a path containing "backup", "archive", "snapshot", \
-"time machine", "versions" as intentional redundancy: keep it, delete the other \
-copy instead, or mark review.
+"time machine", "versions" as intentional redundancy. Never mark it "delete"; \
+mark it "review". Never choose it as keep_path while the group has a copy \
+outside such a path: that copy is the original, and keeping the backup instead \
+would delete it.
   - A group of exact duplicates (similarity 100) that differ only in folder is \
 usually safe to deduplicate.
 
@@ -125,9 +127,9 @@ def score_keep(path: str, size: int) -> float:
     # implementing it, and the result was the worst outcome this tool can
     # produce: with the original under a path that scores badly - a download
     # folder, say - the backup won, and the only real copy was the one offered
-    # for deletion. The penalty is larger than any other here, so a backup
-    # loses to any non-backup copy; when every copy is a backup they are all
-    # charged alike and the rest of the scoring decides.
+    # for deletion. The penalty alone does not settle it, because a copy marker
+    # and a download folder together outweigh it - so the ranking puts every
+    # non-backup copy first and only then looks at this score.
     if PROTECTED_DIRS.search(lower):
         score -= 30
     score -= len(name) * 0.05
@@ -213,18 +215,26 @@ def heuristic_suggestions(db, scan_id: int, group_ids=None, prefer="oldest") -> 
             continue
         when = {r["id"]: copy_date(r) for r in members}
         oldest, newest = min(when.values()), max(when.values())
+        score = {r["id"]: (score_keep(r["path"], r["size"])
+                           + age_bonus(when[r["id"]], oldest, newest, prefer))
+                 for r in members}
+        # Outside a backup path first, whatever the scores say.
         ranked = sorted(
             members,
-            key=lambda r: (score_keep(r["path"], r["size"])
-                           + age_bonus(when[r["id"]], oldest, newest, prefer)),
+            key=lambda r: (not PROTECTED_DIRS.search(r["path"].lower()),
+                           score[r["id"]]),
             reverse=True,
         )
         keeper = ranked[0]
+        over_backup = score[keeper["id"]] < max(score.values())
 
         wanted_end = newest if prefer == "newest" else oldest
         by_age = newest > oldest and when[keeper["id"]] == wanted_end
         dated = any(r["taken_at"] for r in members)
-        if by_age:
+        if over_backup:
+            keep_reason = ("The other copy is a backup - this one is kept even "
+                           "though its name or folder looks worse.")
+        elif by_age:
             keep_reason = ("The %s copy of the group, by %s."
                            % ("newest" if prefer == "newest" else "oldest",
                               "the date in the file itself" if dated
@@ -298,6 +308,30 @@ def heuristic_suggestions(db, scan_id: int, group_ids=None, prefer="oldest") -> 
     for i in range(0, len(pending), SUGGEST_CHUNK):
         db.executemany(sql, pending[i:i + SUGGEST_CHUNK])
     return len(pending)
+
+
+def _guard_backups(files, verdicts) -> None:
+    """Hold the model to the backup rule the local engine follows.
+
+    A backup copy is never offered for deletion. And if only backup copies
+    would be kept, nothing outside them is offered either: that would delete
+    the original and leave the redundant copy. Both become "review", so the
+    decision stays with the user. The prompt asks for this; a prompt is not a
+    guarantee.
+    """
+    backups = {str(f["id"]) for f in files if PROTECTED_DIRS.search(f["path"].lower())}
+    original_kept = any(v["action"] == "keep" and fid not in backups
+                        for fid, v in verdicts.items())
+    for fid, verdict in verdicts.items():
+        if verdict["action"] != "delete":
+            continue
+        if fid in backups:
+            verdict.update(action="review", reason=(
+                "Lives under a backup/archive path - redundancy may be intentional."))
+        elif backups and not original_kept:
+            verdict.update(action="review", reason=(
+                "The only copy suggested to keep is a backup - confirm this is "
+                "not the original."))
 
 
 # --------------------------------------------------------------------------
@@ -580,6 +614,7 @@ class AIEngine:
                     "action": "keep",
                     "reason": "Kept automatically - a group must retain one copy.",
                 }
+            _guard_backups(group["files"], verdicts)
             keep_file_id = path_to_id.get(suggestion.keep_path)
             self.db.execute(
                 """INSERT INTO suggestions(group_id,scan_id,source,keep_file_id,
