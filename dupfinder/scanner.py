@@ -728,6 +728,7 @@ class ScanEngine:
     def _run(self, scan_id, root, opts):
         try:
             self._walk(scan_id, root, opts)
+            self._recognise_moved(scan_id)
             candidates = self._by_size(scan_id, opts)
             candidates = self._quick_pass(scan_id, candidates)
             md5_groups = self._md5_pass(
@@ -937,6 +938,102 @@ class ScanEngine:
         if gone:
             self._log_note("%d file(s) have gone since the last pass" % gone)
         return gone
+
+    def _recognise_moved(self, scan_id):
+        """Give renamed and moved files the signatures of their old path.
+
+        The cache is keyed on the path, so renaming a folder made every film in
+        it unknown, and frames and byte hash of each were computed again. The
+        index of earlier scans also holds the inode, which a rename keeps.
+
+        In doubt a file is computed again. It is recognised only if
+
+          - inode, size, mtime and extension are those of an indexed file,
+          - the device is the same as well, or the file name is (Btrfs numbers
+            its devices anew at every boot, so the device alone would forget
+            everything on a NAS that restarts),
+          - nothing exists at the old path any more,
+          - no second file claims the same old path, and no second old path
+            says something different,
+          - and the quick hash agrees, where one is known.
+
+        Only what the near-duplicate pass uses is taken over; it never leads
+        to a suggested deletion. MD5 and byte comparison are not: a duplicate
+        is offered for deletion only after it was read under its present path.
+        """
+        conn = self.db.connect()
+        with self.db.write_lock:
+            conn.execute("DROP TABLE IF EXISTS moved")
+            conn.execute(
+                """CREATE TEMP TABLE moved AS
+                   SELECT f.id, f.path, f.name, f.ext, f.size, f.mtime,
+                          f.dev, f.inode
+                   FROM files f LEFT JOIN hash_cache h
+                     ON h.path=f.path AND h.size=f.size
+                        AND abs(h.mtime-f.mtime) < 0.001
+                        AND (h.fuzzy IS NOT NULL OR h.dhash IS NOT NULL)
+                   WHERE f.scan_id=? AND f.status='present' AND f.inode>0
+                     AND f.size>=? AND h.path IS NULL""",
+                (scan_id, int(self.config["fuzzy_min_size"])))
+            conn.execute("CREATE INDEX temp.idx_moved ON moved(inode, size)")
+            conn.commit()
+        try:
+            # CROSS JOIN fixes the order: one pass over the index of all scans,
+            # looking each file up among the unknown ones.
+            rows = [] if not self.db.one("SELECT 1 FROM moved LIMIT 1") else (
+                self.db.query(
+                    """SELECT DISTINCT m.id, m.path, m.size, m.mtime,
+                              o.path AS old, h.quick, h.fuzzy, h.dhash, h.taken_at
+                       FROM files o CROSS JOIN moved m
+                         ON m.inode=o.inode AND m.size=o.size
+                            AND m.mtime=o.mtime AND m.ext=o.ext
+                            AND (m.dev=o.dev OR m.name=o.name)
+                       JOIN hash_cache h
+                         ON h.path=o.path AND h.size=o.size
+                            AND abs(h.mtime-o.mtime) < 0.001
+                            AND (h.fuzzy IS NOT NULL OR h.dhash IS NOT NULL)
+                       WHERE o.path<>m.path"""))
+        finally:
+            with self.db.write_lock:
+                conn.execute("DROP TABLE IF EXISTS moved")
+                conn.commit()
+
+        claims = defaultdict(set)
+        options = defaultdict(list)
+        for row in rows:
+            claims[row["old"]].add(row["id"])
+            options[row["id"]].append(row)
+
+        known = 0
+        batch = []
+        for found in options.values():
+            self._abort_if_cancelled()
+            found = [r for r in found if not os.path.lexists(r["old"])]
+            if (not found or any(len(claims[r["old"]]) > 1 for r in found)
+                    or len({(r["fuzzy"], r["dhash"], r["taken_at"])
+                            for r in found}) > 1):
+                continue
+            row = found[0]
+            quick = {r["quick"] for r in found if r["quick"]}
+            fresh = None
+            if quick:
+                try:
+                    fresh = hashing.quick_hash(row["path"], row["size"])
+                except OSError:
+                    continue
+                if quick != {fresh}:
+                    continue
+            batch.append((row["path"], row["size"], row["mtime"], fresh, None,
+                          row["fuzzy"], row["dhash"], row["taken_at"]))
+            known += 1
+            if len(batch) >= BATCH:
+                self.db.cache_put_many(batch)
+                batch = []
+        self.db.cache_put_many(batch)
+        if known:
+            self._log_note("%s renamed or moved file(s) recognised"
+                           % "{:,}".format(known))
+        return known
 
     def _previous_scan(self, scan_id, root):
         """The last scan of this exact root that ran to completion.

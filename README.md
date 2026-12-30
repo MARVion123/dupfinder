@@ -261,6 +261,17 @@ are cached on path + size + mtime, so an unchanged tree is answered from the
 database. Measured on 20,000 files: **148 s** cold, **4 s** warm. Edit one file
 and only the pairs it belongs to are compared again.
 
+**Renaming a folder does not start over.** The cache is keyed on the path, so
+`Urlaub` renamed to `!Urlaub` used to be a folder full of unknown films. The
+index also holds each file's inode, which a rename and a move within one shared
+folder keep. A file with the inode, size, mtime and extension of an indexed one
+whose old path is gone keeps its near-duplicate signatures: frame hashes, byte
+hash and recording date. If anything is ambiguous it is computed again, and so
+is everything after moving a file to another shared folder, which copies it.
+MD5 and byte comparison are never taken over: what is offered for deletion was
+read under the path it has now. The old path has to be in a scan the database
+still holds, so prune or empty it after the rescan rather than before.
+
 **Results appear while the scan runs.** Exact groups are published the moment
 pass 5 proves them, complete with suggestions, rather than at the very end.
 The near-duplicate pass that follows is the slow one, and there is no reason to

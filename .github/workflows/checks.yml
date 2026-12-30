@@ -49,6 +49,9 @@ jobs:
       - name: New duplicates are read once and proven as strictly as before
         run: python3 tests/test_read_once.py
 
+      - name: A renamed folder is recognised, and a lookalike is not
+        run: python3 tests/test_moved_files.py
+
       - name: What the near-duplicate pass reports while it runs
         run: python3 tests/test_progress.py
 
