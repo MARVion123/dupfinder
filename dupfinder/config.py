@@ -63,6 +63,10 @@ DEFAULTS = {
     "min_size": 1,
     "max_size": 0,  # 0 = no limit
     "follow_symlinks": False,
+    # What people add to a folder name without meaning another folder. The
+    # similar-names view ignores these at either end of a name. A sign counts
+    # wherever it stands there; a word only as a word of its own.
+    "folder_name_extras": ["!", "TODO"],
     "cross_filesystem": True,
     # Quick rescan. A directory whose mtime has not moved since the last
     # completed scan had nothing added, removed or renamed, so its file list is

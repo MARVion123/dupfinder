@@ -25,7 +25,7 @@
     <button id="btnResume" class="primary hidden">Resume scan</button>
     <button id="btnRescan" class="ghost hidden">Run again</button>
     <button id="btnSuggest" class="ghost">AI suggestions</button>
-    <button id="btnFolders" class="ghost" title="Folders that hold the same files">Folders</button>
+    <button id="btnFolders" class="ghost" title="Folders that hold the same files, or have nearly the same name">Folders</button>
     <button id="btnLog" class="ghost">Log</button>
     <button id="btnSettings" class="ghost" title="Settings">⚙</button>
   </div>
@@ -286,6 +286,11 @@
         <span class="hint">One extension per line. Compressed formats gain almost nothing from the fuzzy hash and cost a full read each. Exact duplicates are still found, and photos still go through the perceptual hash.</span>
       </label>
       <label>Excluded folder names <textarea id="setExcludes" rows="3"></textarea></label>
+      <label>Additions to ignore in folder names <textarea id="setNameExtras" rows="2" spellcheck="false"></textarea>
+        <span class="hint">One per line, at the start or the end of a name. With <code>!</code> and
+        <code>TODO</code>, the folders <code>Urlaub</code>, <code>!Urlaub</code> and <code>Urlaub TODO</code>
+        are listed as a pair under Folders. It only lists them; nothing is deleted. No new scan needed.</span>
+      </label>
       <label>Allowed roots <textarea id="setRoots" rows="2"></textarea></label>
 
       <div class="danger-zone">
@@ -319,11 +324,18 @@
 
 <div id="modalFolders" class="modal hidden">
   <div class="modal-box wide">
-    <h2>Folders holding the same files</h2>
-    <p class="muted">Two hundred rows saying &ldquo;this clip is in two places&rdquo; are
+    <h2 id="folderTitle">Folders holding the same files</h2>
+    <label class="folder-depth">Show
+      <select id="fFolderView">
+        <option value="shared">folders holding the same files</option>
+        <option value="names">folders with nearly the same name</option>
+      </select>
+    </label>
+    <p class="muted hidden" id="folderNamesIntro"></p>
+    <p class="muted" id="folderSharedIntro">Two hundred rows saying &ldquo;this clip is in two places&rdquo; are
     often one fact: two folders are the same folder twice. Pairs whose names mean
     the same thing are listed first.</p>
-    <label class="folder-depth">Compare at
+    <label class="folder-depth" id="folderDepthRow">Compare at
       <select id="fFolderDepth">
         <option value="0">the folders themselves</option>
         <option value="2">2 levels up</option>
@@ -340,7 +352,7 @@
           <tr>
             <th>Folder pair</th>
             <th class="num">Shared files</th>
-            <th class="num">Overlap</th>
+            <th class="num" title="How much of the smaller folder is also in the other one">Overlap</th>
             <th class="num">Shared size</th>
           </tr>
         </thead>

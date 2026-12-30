@@ -65,6 +65,16 @@ function buildFixture() {
   fs.writeFileSync(path.join(tree, "a/notes.txt"), text);
   fs.writeFileSync(path.join(tree, "c/notes-backup.txt"), text);
 
+  // The same two files, in folders whose names differ by an addition. The
+  // identical copies are of notes.txt, so the number of groups stays as it is.
+  for (const d of ["c/Urlaub", "c/!Urlaub", "c/Leer", "c/Leer TODO"]) {
+    fs.mkdirSync(path.join(tree, d));
+  }
+  fs.writeFileSync(path.join(tree, "c/Urlaub/n.txt"), text);
+  fs.writeFileSync(path.join(tree, "c/!Urlaub/n.txt"), text);
+  fs.writeFileSync(path.join(tree, "c/Leer/1.bin"), crypto.randomBytes(900));
+  fs.writeFileSync(path.join(tree, "c/Leer TODO/2.bin"), crypto.randomBytes(901));
+
   fs.writeFileSync(path.join(tree, "a/unique.bin"), crypto.randomBytes(100000));
 
   // Two identical photos carrying an EXIF capture date and a camera, so the
@@ -533,6 +543,41 @@ async function run() {
       `${saved.ctph_min_size} bytes`);
     step("fuzzy byte budget persists as bytes", saved.fuzzy_max_bytes === 33554432,
       `${saved.fuzzy_max_bytes} bytes`);
+
+    // 9b. Folders with nearly the same name -----------------------------
+    await page.click("#btnFolders");
+    await page.waitForSelector("#modalFolders:not(.hidden)");
+    step("the folder view opens on shared files, as before",
+      await page.locator("#folderDepthRow").isVisible()
+      && !(await page.locator("#folderNamesIntro").isVisible()));
+    await page.selectOption("#fFolderView", "names");
+    await page.waitForSelector("tr.name-pair");
+    const namePairs = await page.locator("tr.name-pair").allInnerTexts();
+    step("both pairs are listed, the one with shared files first",
+      namePairs.length === 2 && /!Urlaub · 1 file, 1 also/.test(namePairs[0])
+      && /Leer TODO · 1 file, 0 also/.test(namePairs[1]), namePairs.join(" | "));
+    await shot("12b-folder-names");
+    await page.click("tr.name-pair >> nth=1");
+    step("a pair that shares nothing has nowhere to jump to",
+      await page.locator("#modalFolders").isVisible());
+    await page.click("tr.name-pair >> nth=0");
+    await page.waitForSelector("#modalFolders.hidden", { state: "attached" });
+    await page.waitForFunction(
+      () => document.querySelectorAll("tr.group-row").length === 1);
+    step("a click opens the comparison of the two folders",
+      /!Urlaub$/.test(await page.locator("#cbPathA").textContent())
+      && /Urlaub$/.test(await page.locator("#cbPathB").textContent()));
+    await page.click("#cbClear");
+    await page.waitForFunction(
+      () => document.querySelectorAll("tr.group-row").length > 1);
+    await page.click("#btnFolders");
+    await page.waitForSelector("#modalFolders:not(.hidden)");
+    await page.selectOption("#fFolderView", "shared");
+    await page.waitForSelector("tr.folder-pair:not(.name-pair)");
+    step("and switching back shows the shared-files view again",
+      await page.locator("#folderDepthRow").isVisible()
+      && await page.locator("tr.name-pair").count() === 0);
+    await page.click("#modalFolders [data-close]");
 
     // 10. Dark mode + narrow viewport -----------------------------------
     const dark = await browser.newContext({ colorScheme: "dark", viewport: { width: 1440, height: 900 } });

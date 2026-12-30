@@ -332,6 +332,9 @@ table.log td { font-size: 12px; }
 
 /* ---------- folder overlap ---------- */
 .tablescroll { max-height: 62vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+/* Inside a box that scrolls by itself there is no top bar to stay clear of:
+   with the 64px of the main grid the header lands on the first row. */
+.tablescroll table.grid th { top: 0; }
 tr.folder-pair { cursor: pointer; }
 tr.folder-pair:hover { background: var(--accent-soft); }
 /* A pair whose names mean the same thing is a different finding from a pair

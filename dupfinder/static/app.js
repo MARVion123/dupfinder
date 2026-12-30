@@ -590,6 +590,7 @@
       });
     });
     $("fFolderDepth").addEventListener("change", openFolders);
+    $("fFolderView").addEventListener("change", openFolders);
     $("fScan").addEventListener("change", function () {
       state.scanId = Number(this.value) || null;
       state.offset = 0; state.open = {}; state.detail = {}; state.selected = {};
@@ -789,6 +790,59 @@
 
     // ---------------------------------------------------------------- folders
   function openFolders() {
+    var names = $("fFolderView").value === "names";
+    $("folderTitle").textContent = names
+      ? "Folders with nearly the same name" : "Folders holding the same files";
+    $("folderSharedIntro").classList.toggle("hidden", names);
+    $("folderDepthRow").classList.toggle("hidden", names);
+    $("folderNamesIntro").classList.toggle("hidden", !names);
+    if (names) openFolderNames();
+    else openSharedFolders();
+  }
+
+  // Pairs like "Urlaub" and "!Urlaub". A listing: the way to act on one is the
+  // folder comparison behind it, where every file goes through the usual
+  // checks.
+  function openFolderNames() {
+    api("/api/folders/names?scan_id=" + (state.scanId || "")).then(function (data) {
+      var pairs = data.pairs || [];
+      var intro = ["The names differ only by an addition at the start or the end: "
+        + ((data.extras || []).join(", ") || "none set") + ". Sub-folders are counted in."
+        + " Click a pair to see the files both hold. Nothing is deleted here."];
+      if (data.total > pairs.length) {
+        intro.push("Showing " + fmtNum(pairs.length) + " of " + fmtNum(data.total) + " pairs.");
+      }
+      if (!data.complete) {
+        intro.push("This scan has not run to the end, so there may be more shared files than shown.");
+      }
+      $("folderNamesIntro").textContent = intro.join(" ");
+
+      var body = $("folderBody");
+      body.innerHTML = pairs.length ? ""
+        : '<tr><td class="muted" colspan="4">No two folders in this scan differ only by such an addition.</td></tr>';
+      function side(path, files, shared) {
+        return '<div class="pairline">' + esc(path) + '<span class="muted"> \u00b7 '
+          + fmtNum(files) + (files === 1 ? " file, " : " files, ") + fmtNum(shared) + " also in the other</span></div>";
+      }
+      pairs.forEach(function (p) {
+        var tr = document.createElement("tr");
+        // Nothing shared means nothing to jump to.
+        var opens = p.a_shared > 0;
+        tr.className = "name-pair" + (opens ? " folder-pair" : "");
+        if (opens) { tr.dataset.a = p.a; tr.dataset.b = p.b; }
+        tr.innerHTML =
+          '<td class="fpath">' + side(p.a, p.a_files, p.a_shared) + side(p.b, p.b_files, p.b_shared) +
+            (p.same_place ? "" : '<div class="reason">in different places</div>') + "</td>" +
+          '<td class="num">' + fmtNum(Math.min(p.a_shared, p.b_shared)) + "</td>" +
+          '<td class="num">' + p.overlap + "%</td>" +
+          '<td class="num"><strong>' + fmtBytes(p.shared_bytes) + "</strong></td>";
+        body.appendChild(tr);
+      });
+      $("modalFolders").classList.remove("hidden");
+    }).catch(fail);
+  }
+
+  function openSharedFolders() {
     var depth = ($("fFolderDepth") || {}).value || "0";
     api("/api/folders?scan_id=" + (state.scanId || "") + "&depth=" + depth)
       .then(function (data) {
@@ -943,6 +997,7 @@
       $("setVideoMinMB").value = Math.round((c.video_min_size || 0) / 1048576);
       $("setSkipExts").value = (c.fuzzy_skip_exts || []).join("\n");
       $("setExcludes").value = (c.exclude_dirs || []).join("\n");
+      $("setNameExtras").value = (c.folder_name_extras || []).join("\n");
       $("setRoots").value = (c.roots_allowlist || []).join("\n");
       $("settingsNote").textContent = settingsNote();
       $("modalSettings").classList.remove("hidden");
@@ -1061,6 +1116,7 @@
         .map(function (s) { return s.trim().toLowerCase(); })
         .filter(Boolean)
         .map(function (s) { return s.charAt(0) === "." ? s : "." + s; }),
+      folder_name_extras: $("setNameExtras").value.split("\n").map(function (s) { return s.trim(); }).filter(Boolean),
       exclude_dirs: $("setExcludes").value.split("\n").map(function (s) { return s.trim(); }).filter(Boolean),
       roots_allowlist: $("setRoots").value.split("\n").map(function (s) { return s.trim(); }).filter(Boolean)
     };
@@ -1110,7 +1166,15 @@
     if (pair) {
       // Jump straight to the groups behind this pair rather than leaving the
       // reader to copy a path by hand.
-      $("fSearch").value = pair.dataset.a;
+      if (pair.dataset.b) {
+        $("fSearch").value = "";
+        state.sideA = pair.dataset.a;
+        state.sideB = pair.dataset.b;
+        renderCompareBar();
+        $("compareBar").classList.remove("hidden");
+      } else {
+        $("fSearch").value = pair.dataset.a;
+      }
       closeModals();
       state.offset = 0;
       loadGroups();

@@ -20,6 +20,7 @@ from .actions import ActionRunner
 from .ai import AIEngine, heuristic_suggestions
 from .db import Database
 from .safety import UnsafePath, available_roots, check_allowed
+from .foldernames import similar_folders
 from .scanner import ScanEngine, folder_kinship
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -181,6 +182,8 @@ class App:
                 return self.api_work_claim(query)
             if path == "/api/database/usage":
                 return self.api_database_usage()
+            if path == "/api/folders/names":
+                return self.api_folder_names(query)
             if path == "/api/folders":
                 return self.api_folders(query)
             m = re.fullmatch(r"/api/group/(\d+)", path)
@@ -699,6 +702,15 @@ class App:
         # different problem from two folders that happen to share files.
         pairs.sort(key=lambda p: (p["related"], p["shared_bytes"]), reverse=True)
         return {"pairs": pairs, "scan_id": scan_id}
+
+    def api_folder_names(self, query):
+        """Pairs of folders whose names differ only by an added "!" or "TODO"."""
+        scan_id = self._latest_scan_id(query)
+        if scan_id is None:
+            return {"pairs": [], "total": 0, "complete": True, "scan_id": None}
+        extras = self.config["folder_name_extras"]
+        found = similar_folders(self.db, scan_id, extras)
+        return dict(found, scan_id=scan_id, extras=extras)
 
     def api_thumb(self, query):
         raw = (query.get("file_id") or [""])[0]
