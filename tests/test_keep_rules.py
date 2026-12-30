@@ -1,9 +1,10 @@
-"""Two ways the wrong copy used to be kept.
+"""Three ways the wrong copy used to be kept.
 
     python3 tests/test_keep_rules.py
 
 The AI was told to keep a backup and delete the other copy instead, which is
-the original. And a scan started from the command line ignored the "which copy
+the original. The local rules did the same when the original had both a copy
+marker and a download folder against it. And a scan started from the command line ignored the "which copy
 to keep" setting. No API call is made here and no key is needed.
 """
 
@@ -122,6 +123,25 @@ def main() -> int:
         v = ai_verdicts(db, {other: "keep", original: "delete"})
         check("a group without backups is untouched",
               v == {other: "keep", original: "delete"}, str(v))
+
+        print("\nthe local rules never prefer a backup either")
+        now = time.time()
+        marked = "/volume1/downloads/urlaub (1).jpg"
+        saved = "/volume1/backup/urlaub.jpg"
+        for prefer in ("oldest", "newest"):
+            for label, shift in (("same date", 0), ("older", -9e7), ("newer", 9e7)):
+                scan = make_scan(db, [[(marked, 5000, now), (saved, 5000, now + shift)]])
+                ai.heuristic_suggestions(db, scan, prefer=prefer)
+                v = verdicts_of(db, scan)
+                check("prefer %s, backup %s: original kept" % (prefer, label),
+                      v == {marked: "keep", saved: "review"}, str(v))
+        scan = make_scan(db, [[("/volume1/backup/b (1).jpg", 5000, now),
+                               ("/volume1/backup/b.jpg", 5000, now)]])
+        ai.heuristic_suggestions(db, scan)
+        v = verdicts_of(db, scan)
+        check("among backups alone the better name still wins",
+              v == {"/volume1/backup/b.jpg": "keep",
+                    "/volume1/backup/b (1).jpg": "review"}, str(v))
 
         print("\na scan from the command line follows the setting")
         for prefer, folder in (("oldest", "alt"), ("newest", "neu")):

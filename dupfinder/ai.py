@@ -110,9 +110,9 @@ def score_keep(path: str, size: int) -> float:
     # implementing it, and the result was the worst outcome this tool can
     # produce: with the original under a path that scores badly - a download
     # folder, say - the backup won, and the only real copy was the one offered
-    # for deletion. The penalty is larger than any other here, so a backup
-    # loses to any non-backup copy; when every copy is a backup they are all
-    # charged alike and the rest of the scoring decides.
+    # for deletion. The penalty alone does not settle it, because a copy marker
+    # and a download folder together outweigh it - so the ranking puts every
+    # non-backup copy first and only then looks at this score.
     if PROTECTED_DIRS.search(lower):
         score -= 30
     score -= len(name) * 0.05
@@ -191,18 +191,26 @@ def heuristic_suggestions(db, scan_id: int, group_ids=None, prefer="oldest") -> 
         # please. So the content date wins wherever it exists.
         when = {r["id"]: (r["taken_at"] or r["mtime"]) for r in members}
         oldest, newest = min(when.values()), max(when.values())
+        score = {r["id"]: (score_keep(r["path"], r["size"])
+                           + age_bonus(when[r["id"]], oldest, newest, prefer))
+                 for r in members}
+        # Outside a backup path first, whatever the scores say.
         ranked = sorted(
             members,
-            key=lambda r: (score_keep(r["path"], r["size"])
-                           + age_bonus(when[r["id"]], oldest, newest, prefer)),
+            key=lambda r: (not PROTECTED_DIRS.search(r["path"].lower()),
+                           score[r["id"]]),
             reverse=True,
         )
         keeper = ranked[0]
+        over_backup = score[keeper["id"]] < max(score.values())
 
         wanted_end = newest if prefer == "newest" else oldest
         by_age = newest > oldest and when[keeper["id"]] == wanted_end
         dated = any(r["taken_at"] for r in members)
-        if by_age:
+        if over_backup:
+            keep_reason = ("The other copy is a backup - this one is kept even "
+                           "though its name or folder looks worse.")
+        elif by_age:
             keep_reason = ("The %s copy of the group, by %s."
                            % ("newest" if prefer == "newest" else "oldest",
                               "the date in the file itself" if dated
