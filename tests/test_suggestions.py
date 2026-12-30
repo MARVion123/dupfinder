@@ -25,10 +25,12 @@ import shutil
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from dupfinder.db import Database                        # noqa: E402
+from dupfinder import ai                                 # noqa: E402
 from dupfinder.ai import heuristic_suggestions           # noqa: E402
 
 FAILURES: list[str] = []
@@ -164,6 +166,62 @@ def main() -> int:
         v = verdicts_of(db, scan)
         check("a 90% match is review, never delete",
               "delete" not in v.values(), str(v))
+
+        # Equal perceptual hashes score 100 without the files being equal: two
+        # unrelated films with black frames do it.
+        scan = make_scan(db, [[
+            ("/volume1/video/one.mp4", 5000, now),
+            ("/volume1/video/two.mp4", 4000, now),
+        ]], kind="near", similarity=100.0)
+        heuristic_suggestions(db, scan)
+        v = verdicts_of(db, scan)
+        check("nor is a near match scoring 100", sorted(v.values()) == ["keep", "review"],
+              str(v))
+
+        # The largest file is what the others are measured against, so it
+        # carries 100 itself. When an older, smaller one is kept instead, that
+        # must not read as "identical".
+        scan = make_scan(db, [[
+            ("/volume1/video/large.mp4", 9000, now),
+            ("/volume1/video/small.mp4", 5000, now - 900 * 86400),
+        ]], kind="near", similarity=100.0)
+        db.execute("""UPDATE group_members SET similarity=84 WHERE file_id=(
+                      SELECT id FROM files WHERE scan_id=? AND name='small.mp4')""",
+                   (scan,))
+        heuristic_suggestions(db, scan)
+        v = verdicts_of(db, scan)
+        check("nor the largest file, when a smaller one is kept",
+              v == {"/volume1/video/large.mp4": "review",
+                    "/volume1/video/small.mp4": "keep"}, str(v))
+        reason = [x["reason"] for x in json.loads(db.one(
+            "SELECT verdicts FROM suggestions WHERE scan_id=?", (scan,))["verdicts"]
+            ).values() if x["action"] == "review"]
+        check("and the reason names the real score", "84%" in "".join(reason), str(reason))
+
+        print("\nthe model cannot offer a near match for deletion either")
+        for kind, expected in (("near", "review"), ("exact", "delete")):
+            scan = make_scan(db, [[("/v/a.mp4", 9, now), ("/v/b.mp4", 9, now)]], kind=kind)
+            advisor = ai.AIEngine.__new__(ai.AIEngine)
+            advisor.db, advisor.config = db, {
+                "ai_max_groups": 9, "ai_model": "", "ai_effort": "",
+                "keep_prefers": "oldest"}
+            batch = advisor._collect(scan, None)
+            say = SimpleNamespace
+            answer = say(stop_reason="end_turn", parsed_output=say(suggestions=[say(
+                group_id=batch[0]["group_id"], keep_path="/v/a.mp4", confidence=90,
+                summary="", merge_plan="", verdicts=[
+                    say(path="/v/a.mp4", action="keep", reason=""),
+                    say(path="/v/b.mp4", action="delete", reason="")])]))
+            messages = say(parse=lambda **_kw: answer)
+            saved, ai._schema_models = ai._schema_models, lambda: None
+            try:
+                advisor._process(say(beta=say(messages=messages), messages=messages),
+                                 scan, batch)
+            finally:
+                ai._schema_models = saved
+            v = verdicts_of(db, scan)
+            check("%s: delete becomes %s" % (kind, expected),
+                  v.get("/v/b.mp4") == expected, str(v))
 
         print("\na group with one surviving copy gets no suggestion")
         scan = make_scan(db, [[("/volume1/photo/only.jpg", 10, now)]])

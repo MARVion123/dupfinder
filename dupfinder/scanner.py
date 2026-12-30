@@ -27,7 +27,7 @@ import time
 import traceback
 from collections import defaultdict
 
-from . import hashing
+from . import hashing, nearest
 from .hashing import Cancelled
 from .helpers import HelperPool
 from .safety import check_allowed
@@ -122,6 +122,57 @@ class _UnionFind:
         for node in list(self.parent):
             out[self.find(node)].append(node)
         return out
+
+
+class _Links:
+    """What connects the near-duplicates: who belongs together, and how closely.
+
+    Holds the byte-hash pairs as they are, but not the perceptual ones. A
+    thousand films opening on the same black frames are half a million pairs,
+    and with the whole library compared that number has no ceiling. Nothing
+    downstream needs the list: a group needs to know its members, the score of
+    a member against the representative - recomputed from the two hashes when
+    asked - and the best score each file reached against anybody.
+    """
+
+    def __init__(self, pairs):
+        self.pairs = pairs
+        self.partners = defaultdict(set)    # byte-hash matches of each file
+        self.best = {}
+        self.hashes = {}                    # file id -> (hash, frames, floor)
+        self._uf = _UnionFind()
+        for (a, b), score in pairs.items():
+            self.partners[a].add(b)
+            self.partners[b].add(a)
+            self.join(a, b)
+            self.raise_best(a, score)
+            self.raise_best(b, score)
+
+    def join(self, a, b):
+        self._uf.union(a, b)
+
+    def raise_best(self, fid, score):
+        if score > self.best.get(fid, 0):
+            self.best[fid] = score
+
+    def score(self, a, b):
+        """The score of this pair, 0 if it did not match directly."""
+        known = self.pairs.get((a, b) if a < b else (b, a))
+        if known:
+            return known
+        one, two = self.hashes.get(a), self.hashes.get(b)
+        if not one or not two or one[1:] != two[1:]:
+            return 0
+        value, frames, floor = one
+        score = nearest.score(value, two[0], frames)
+        return score if score >= floor else 0
+
+    def indirect(self, a, b):
+        """Best known score linking two members that were joined transitively."""
+        return max(self.best.get(a, 0), self.best.get(b, 0)) * 0.9
+
+    def groups(self):
+        return self._uf.groups().values()
 
 
 def name_similarity(a: str, b: str) -> float:
@@ -1280,23 +1331,19 @@ class ScanEngine:
 
         pairs = {}
         self._compare_fuzzy_buckets(info, threshold, pairs)
+        links = _Links(pairs)
         if want_images:
-            self._compare_image_buckets(info, threshold, pairs)
-        if not pairs:
-            return []
+            self._compare_perceptual(info, threshold, links)
 
-        uf = _UnionFind()
-        for (a, b) in pairs:
-            uf.union(a, b)
         groups = []
         exact_ids = {i for _s, _v, ids in exact for i in ids}
-        for members in uf.groups().values():
+        for members in links.groups():
             if len(members) < 2:
                 continue
             # A cluster that is entirely inside one exact group adds nothing.
             if all(m in exact_ids for m in members):
                 continue
-            groups.append((members, pairs))
+            groups.append((members, links))
         return groups
 
     def _compare_fuzzy_buckets(self, info, threshold, pairs):
@@ -1397,30 +1444,84 @@ class ScanEngine:
             self._log_note("compared %s candidate pairs from %s signatures"
                            % ("{:,}".format(seen), "{:,}".format(indexed)))
 
-    def _compare_image_buckets(self, info, threshold, pairs):
-        images = [fid for fid, m in info.items() if m["dhash"]]
-        cap = int(self.config["fuzzy_bucket_cap"]) * 4
-        if len(images) > cap:
-            images = images[:cap]
-        for i in range(len(images)):
+    def _compare_perceptual(self, info, threshold, links):
+        """Compare every image with every image and every video with every video.
+
+        This used to look at the first `fuzzy_bucket_cap * 4` files - 2,400,
+        the largest ones - and say nothing about the rest. nearest.py makes the
+        full comparison affordable, so there is no limit any more.
+
+        Files sharing one hash are compared as one. They match each other by
+        definition, and whatever one of them matches they all match.
+        """
+        kinds = {}
+        for fid, meta in info.items():
+            sig = meta["dhash"]
+            if not sig:
+                continue
+            video = hashing.is_video_signature(sig)
+            parts = str(sig).split(":")[1:] if video else [sig]
+            try:
+                value = int("".join(["%016x" % int(p, 16) for p in parts]), 16)
+            except ValueError:
+                continue
+            # Several frames averaged, so the bar can sit lower than for a
+            # single still without inviting coincidences.
+            floor = max(threshold, 80 if video else 88)
+            links.hashes[fid] = (value, len(parts), floor)
+            kinds.setdefault((video, len(parts), floor), {}).setdefault(
+                value, []).append(fid)
+
+        for (video, frames, floor), by_value in kinds.items():
+            if floor <= 100:
+                self._link_similar("videos" if video else "images",
+                                   by_value, frames, floor, links)
+
+    def _link_similar(self, what, by_value, frames, floor, links):
+        values = list(by_value)
+        files = list(by_value.values())
+        # Almost no file has a byte-hash match as well. The ones that do keep
+        # that score for the pair, so they need a look at who the partner was.
+        both = [[f for f in ids if f in links.partners] for ids in files]
+        best = [0] * len(values)
+
+        def meet(i, j, score):
+            for fid in both[i]:
+                if score > links.best.get(fid, 0):
+                    partners = links.partners[fid]
+                    if any(f != fid and f not in partners for f in files[j]):
+                        links.raise_best(fid, score)
+            if score > best[i]:
+                best[i] = score
+
+        for i, ids in enumerate(files):
+            if len(ids) > 1:
+                for fid in ids[1:]:
+                    links.join(ids[0], fid)
+                meet(i, i, 100)
+
+        note = self.status().get("note")
+        shown = time.time()
+
+        def tick(done, total):
+            nonlocal shown
             self._abort_if_cancelled()
-            a = images[i]
-            for j in range(i + 1, len(images)):
-                b = images[j]
-                key = (min(a, b), max(a, b))
-                if key in pairs:
-                    continue
-                sig_a, sig_b = info[a]["dhash"], info[b]["dhash"]
-                if hashing.is_video_signature(sig_a) or hashing.is_video_signature(sig_b):
-                    # Several frames averaged, so the bar can sit lower than for
-                    # a single still without inviting coincidences.
-                    score = hashing.video_compare(sig_a, sig_b)
-                    floor = max(threshold, 80)
-                else:
-                    score = hashing.dhash_similarity(sig_a, sig_b)
-                    floor = max(threshold, 88)
-                if score >= floor:
-                    pairs[key] = score
+            if not done % 256 and time.time() - shown >= 1:
+                shown = time.time()
+                self._log_note("comparing {:,} {}: {:.0f}%".format(
+                    len(values), what, 100.0 * done / total))
+
+        for i, j, score in nearest.similar_pairs(values, frames, floor, tick):
+            links.join(files[i][0], files[j][0])
+            meet(i, j, score)
+            meet(j, i, score)
+
+        for i, score in enumerate(best):
+            if score:
+                for fid in files[i]:
+                    if fid not in links.partners:
+                        links.raise_best(fid, score)
+        self._log_note(note)
 
     def _pair_score(self, a, b) -> int:
         fz = hashing.fuzzy_compare(a["fuzzy"], b["fuzzy"])
@@ -1461,7 +1562,7 @@ class ScanEngine:
             if phase:
                 self._bump("done")
 
-        for members, pairs in near:
+        for members, links in near:
             self._abort_if_cancelled()
             meta = self._meta(conn, members)
             if len(meta) < 2:
@@ -1475,8 +1576,8 @@ class ScanEngine:
             for m in meta:
                 if m["id"] == rep:
                     continue
-                key = (min(rep, m["id"]), max(rep, m["id"]))
-                sims[m["id"]] = float(pairs.get(key, 0) or self._indirect(pairs, rep, m["id"]))
+                sims[m["id"]] = float(links.score(rep, m["id"])
+                                      or links.indirect(rep, m["id"]))
             avg = sum(v for k, v in sims.items() if k != rep) / max(1, len(sims) - 1)
             gid = self._insert_group(
                 conn, scan_id, "near", None, round(avg, 1), False,
@@ -1493,21 +1594,17 @@ class ScanEngine:
         # batch appear at once rather than half-built.
         conn.commit()
 
-    @staticmethod
-    def _indirect(pairs, a, b):
-        """Best known score linking two members that were joined transitively."""
-        best = 0
-        for (x, y), score in pairs.items():
-            if a in (x, y) or b in (x, y):
-                best = max(best, score)
-        return best * 0.9
-
     def _meta(self, conn, ids):
-        marks = ",".join("?" * len(ids))
-        return conn.execute(
-            "SELECT id,path,parent,name,size,mtime FROM files WHERE id IN (%s)" % marks,
-            tuple(ids),
-        ).fetchall()
+        # In portions: SQLite takes 32,766 parameters per statement, 999 in
+        # older builds, and a group has no upper size.
+        ids = sorted(ids)
+        rows = []
+        for chunk in _chunks(ids, 500):
+            marks = ",".join("?" * len(chunk))
+            rows += conn.execute(
+                "SELECT id,path,parent,name,size,mtime FROM files WHERE id IN (%s)"
+                " ORDER BY id" % marks, tuple(chunk)).fetchall()
+        return rows
 
     def _insert_group(self, conn, scan_id, kind, signature, similarity, verified, ids, sims):
         rows = self._meta(conn, ids)

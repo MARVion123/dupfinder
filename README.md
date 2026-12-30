@@ -78,6 +78,28 @@ candidate pairs out of 57,630 possible — 0.1% of the work. The old cap found
 ignored, which is the one lossy step: a window common to thousands of files
 says nothing about any particular pair.
 
+**The same goes for images and video.** The perceptual comparison kept its own
+cap for longer: it looked at the 2,400 largest files and said nothing about the
+rest. It now compares every image with every image and every video with every
+video. An index does not help here — two encodes may differ in 40 of 192 bits,
+which is too far apart for one that is not allowed to miss anything — so the
+comparison is still complete, only much cheaper: the hashes are laid out as one
+big integer per bit position, and one hash is measured against 32,768 others
+with a few hundred `^` and `&`. Same scores as the pair-by-pair loop, nothing
+approximated. Measured on one core of a 2.1 GHz Xeon, on random hashes with 10%
+near-copies:
+
+| files | before | now | extra memory |
+|---|---|---|---|
+| 2,400 videos | 10.1 s | 0.1 s | 3 MB |
+| 25,000 videos | 2,400 compared | 4.2 s | 31 MB |
+| 100,000 videos | 2,400 compared | 44 s | 108 MB |
+| 100,000 images | 2,400 compared | 12 s | 63 MB |
+
+A NAS core is slower; going by the byte hash, which runs at 2.3 MiB/s on that
+Xeon and 0.33 on the NAS, by a factor of about seven. It stays quadratic: twice
+the files take up to four times as long.
+
 Together with the worker processes this compounds — the comparison stage was
 what the parallel hashing was waiting on. The same benchmark went from 2.3× to
 **7.0×**.
@@ -276,6 +298,10 @@ be conservative: never propose deleting a whole group, always flag anything
 under a `backup`/`archive`/`snapshot` path, and mark sub-100% matches as
 *review* when the paths suggest deliberately different versions. It also gets
 your *Which copy to keep* setting and the date of each copy, described below.
+
+Near-duplicates are only ever marked *review*, even at 100% and whatever the
+model answers: that score says two files look alike, not that they are the same.
+Only byte-identical copies are offered for deletion.
 
 When no API key is configured the same UI is filled by a local rule engine
 (path depth, folder quality, `copy`/`(1)`/`~` markers, age), so the app is fully
@@ -756,6 +782,7 @@ The DSM package has its own test, which needs nothing but Python:
 ```sh
 python3 tests/test_spk.py             # builds the .spk and takes it apart again
 python3 tests/test_fuzzy_index.py     # the index finds what exhaustive comparison finds
+python3 tests/test_perceptual_compare.py # images and video: all compared, same answers
 python3 tests/test_helper.py          # helper machines: same answers, no dependency
 python3 tests/test_video_signature.py # frame hashing, no ffmpeg needed
 python3 tools/check_docs.py           # do the docs still describe this repository?
@@ -780,10 +807,9 @@ anything the site claims.
   Samba and DSM services stay responsive.
 - Pass 3 kills the overwhelming majority of candidates after 128 KiB, so full
   hashing usually touches a small fraction of the library.
-- The fuzzy pass is the expensive one. It is bucketed by CTPH block size (only
-  comparable signatures are ever compared) and capped per bucket, which keeps
-  it far away from O(n²) on large libraries. Turn it off for a fast exact-only
-  run.
+- The fuzzy pass is the expensive one, and nearly all of it is hashing. Byte
+  signatures are compared through an index, perceptual hashes in full but at a
+  few nanoseconds per pair. Turn it off for a fast exact-only run.
 - Re-running a scan on a mostly-unchanged tree is dominated by the walk, not by
   hashing, thanks to the hash cache.
 
@@ -797,6 +823,7 @@ dupfinder/
   db.py         SQLite schema, per-thread connections, hash cache
   safety.py     path allowlist - every filesystem call goes through here
   hashing.py    quick hash, MD5, byte compare, CTPH fuzzy hash, image dHash
+  nearest.py    all pairs of perceptual hashes within a given distance
   scanner.py    the six-pass engine, cancellation, grouping
   ai.py         Claude suggestions + local heuristic fallback
   actions.py    quarantine / recycle / delete / restore, all logged
