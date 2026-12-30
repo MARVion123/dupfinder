@@ -112,6 +112,10 @@
     api("/api/status").then(function (data) {
       renderScanStatus(data.scan, data.resumable);
       renderAiStatus(data.ai);
+      // On every poll, not when the dialog opens: a tab left open across an
+      // upgrade then names the build that is answering, not the one it loaded
+      // from.
+      $("settingsVersion").textContent = "Version " + data.version;
       window.__pillow = data.pillow;
       window.__video = data.video;
     }).catch(function () { /* transient - keep polling */ });
