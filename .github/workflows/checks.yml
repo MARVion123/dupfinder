@@ -65,6 +65,7 @@ jobs:
         run: |
           set -e
           for t in tests/test_fuzzy_index.py \
+                   tests/test_perceptual_compare.py \
                    tests/test_video_signature.py \
                    tests/test_helper.py; do
             echo "== $t"
