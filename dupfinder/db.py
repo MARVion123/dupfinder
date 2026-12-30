@@ -161,6 +161,22 @@ CREATE TABLE IF NOT EXISTS verify_cache (
 """
 
 
+# A value the row already has is kept only while the file is still the one it
+# was taken from. Once size or mtime have moved, what is not supplied afresh
+# becomes empty: keeping it would put the old content's hash under the new
+# content's size and mtime, where every later lookup takes it for valid.
+CACHE_UPSERT = """INSERT INTO hash_cache
+       (path,size,mtime,quick,md5,fuzzy,dhash,taken_at,seen_at)
+   VALUES(?,?,?,?,?,?,?,?,?)
+   ON CONFLICT(path) DO UPDATE SET
+     size=excluded.size, mtime=excluded.mtime, %s,
+     seen_at=excluded.seen_at""" % ", ".join(
+    "{0}=COALESCE(excluded.{0}, CASE WHEN hash_cache.size=excluded.size "
+    "AND abs(hash_cache.mtime-excluded.mtime) < 0.001 "
+    "THEN hash_cache.{0} END)".format(column)
+    for column in ("quick", "md5", "fuzzy", "dhash", "taken_at"))
+
+
 class Database:
     def __init__(self, path: str):
         self.path = path
@@ -245,16 +261,7 @@ class Database:
         conn = self.connect()
         with self.write_lock:
             conn.execute(
-                """INSERT INTO hash_cache(path,size,mtime,quick,md5,fuzzy,dhash,taken_at,seen_at)
-                   VALUES(?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(path) DO UPDATE SET
-                     size=excluded.size, mtime=excluded.mtime,
-                     quick=COALESCE(excluded.quick, hash_cache.quick),
-                     md5=COALESCE(excluded.md5, hash_cache.md5),
-                     fuzzy=COALESCE(excluded.fuzzy, hash_cache.fuzzy),
-                     dhash=COALESCE(excluded.dhash, hash_cache.dhash),
-                     taken_at=COALESCE(excluded.taken_at, hash_cache.taken_at),
-                     seen_at=excluded.seen_at""",
+                CACHE_UPSERT,
                 (path, size, mtime, quick, md5, fuzzy, dhash, taken_at, time.time()),
             )
             conn.commit()
@@ -291,16 +298,7 @@ class Database:
         now = time.time()
         with self.write_lock:
             conn.executemany(
-                """INSERT INTO hash_cache(path,size,mtime,quick,md5,fuzzy,dhash,taken_at,seen_at)
-                   VALUES(?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(path) DO UPDATE SET
-                     size=excluded.size, mtime=excluded.mtime,
-                     quick=COALESCE(excluded.quick, hash_cache.quick),
-                     md5=COALESCE(excluded.md5, hash_cache.md5),
-                     fuzzy=COALESCE(excluded.fuzzy, hash_cache.fuzzy),
-                     dhash=COALESCE(excluded.dhash, hash_cache.dhash),
-                     taken_at=COALESCE(excluded.taken_at, hash_cache.taken_at),
-                     seen_at=excluded.seen_at""",
+                CACHE_UPSERT,
                 [tuple(row) + (now,) for row in rows],
             )
             conn.commit()

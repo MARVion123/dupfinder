@@ -266,8 +266,12 @@ class ActionRunner:
                                     dst, d_stat.st_size, d_stat.st_mtime)
         if cached is None:
             cached = files_identical(src, dst)
-            self.db.verify_put(src, s_stat.st_size, s_stat.st_mtime,
-                               dst, d_stat.st_size, d_stat.st_mtime, cached)
+            # Only a proof is worth remembering. A "no" may just mean that one
+            # of them could not be read, and would hide the pair from then on.
+            if cached:
+                self.db.verify_put_many([self.db.verify_row(
+                    src, s_stat.st_size, s_stat.st_mtime,
+                    dst, d_stat.st_size, d_stat.st_mtime, True)])
         if not cached:
             return "The two files are not byte-identical - refusing to link them"
         return None

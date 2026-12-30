@@ -43,8 +43,20 @@ jobs:
       - name: Folders whose names differ only by an addition
         run: python3 tests/test_folder_names.py
 
+      - name: Linking instead of deleting, with more than two copies
+        run: python3 tests/test_link_files.py
+
       - name: Pausing a scan and carrying it on
         run: python3 tests/test_pause_resume.py
+
+      - name: Finished work is saved, and only while it is still true
+        run: python3 tests/test_saved_work.py
+
+      - name: New duplicates are read once and proven as strictly as before
+        run: python3 tests/test_read_once.py
+
+      - name: A renamed folder is recognised, and a lookalike is not
+        run: python3 tests/test_moved_files.py
 
       - name: What the near-duplicate pass reports while it runs
         run: python3 tests/test_progress.py

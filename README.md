@@ -25,12 +25,19 @@ one affordable:
 | 2. Size | Only sizes that occur more than once can be duplicates | free |
 | 3. Quick hash | MD5 of first 64 KiB + last 64 KiB + size | 128 KiB read |
 | 4. Full MD5 | Whole-file content hash of whatever survived | full read |
-| 5. Verify | **Byte-for-byte** comparison of every MD5 match | full read |
+| 5. Verify | **Byte-for-byte** comparison of every MD5 match | mostly free: done while pass 4 reads |
 | 6. Fuzzy | CTPH (ssdeep-style), perceptual image hashing, video frame hashing | 2 MiB from the middle |
 
 Pass 5 is the "if not sure, go deeper" step. MD5 collisions are astronomically
 unlikely, but deletion is irreversible, so a match is proven rather than
 assumed. Groups that pass it are marked **✔ verified**.
+
+New duplicates are read once for both. Pass 4 opens the files that share a size
+and a quick hash side by side, hashes each and compares every byte with the
+first of them on the way; pass 5 finds those pairs proven. A pair counts only if
+both files were read to their end, held the indexed number of bytes, and still
+carry the indexed size and mtime afterwards. Anything else — a third variant, a
+file that changed or could not be read — is compared by pass 5 as before.
 
 Pass 6 is what produces a *rating* rather than a yes/no. A pure-Python
 context-triggered piecewise hash scores content similarity 0–100, reading a
@@ -205,13 +212,13 @@ all of it. What a resume actually costs is one more pass over the directory
 tree and the arithmetic of grouping — minutes, against the hours the hashing
 took.
 
-Hashes reach the disk as they are computed, in batches of 400, and the
-database runs in WAL mode — so a pause, a cancel or a power cut keeps
-everything up to that point, and the batch in progress is written out on the
-way down rather than discarded. That last part was wrong until build 0025:
-the final flush sat outside the `try/finally`, so a pause threw away up to
-399 signatures that had already been paid for. For video, each of those is
-three ffmpeg seeks.
+Hashes reach the disk as they are computed, in batches of 400 or every fifteen
+seconds, whichever comes first, and the database runs in WAL mode. A pause or
+a cancel writes out the batch in progress on the way down; a power cut costs
+the last seconds, and in the near-duplicate pass the 256 files that are in the
+workers' hands. Up to build 0034 only the near-duplicate pass did that: a pause
+during full hashing threw away up to 399 finished files, which for films is
+hours of reading. `tests/test_saved_work.py` pauses every pass and counts.
 
 **A restart on a schedule is the case this was built for.** A NAS that
 reboots every Sunday night would otherwise need a trip to the browser every
@@ -253,6 +260,17 @@ the clearing removed it finds 588 groups where there are 400.
 are cached on path + size + mtime, so an unchanged tree is answered from the
 database. Measured on 20,000 files: **148 s** cold, **4 s** warm. Edit one file
 and only the pairs it belongs to are compared again.
+
+**Renaming a folder does not start over.** The cache is keyed on the path, so
+`Urlaub` renamed to `!Urlaub` used to be a folder full of unknown films. The
+index also holds each file's inode, which a rename and a move within one shared
+folder keep. A file with the inode, size, mtime and extension of an indexed one
+whose old path is gone keeps its near-duplicate signatures: frame hashes, byte
+hash and recording date. If anything is ambiguous it is computed again, and so
+is everything after moving a file to another shared folder, which copies it.
+MD5 and byte comparison are never taken over: what is offered for deletion was
+read under the path it has now. The old path has to be in a scan the database
+still holds, so prune or empty it after the rescan rather than before.
 
 **Results appear while the scan runs.** Exact groups are published the moment
 pass 5 proves them, complete with suggestions, rather than at the very end.
