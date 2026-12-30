@@ -336,6 +336,34 @@ def main() -> int:
         check("the files carry the same signatures", on_files == kept,
               "%d on files, %d in cache" % (on_files, kept))
 
+        # ---- forgetting ---------------------------------------------
+        print("")
+        print("forgetting the last scan, but never one in flight")
+        # Emptying the database calls this. The status is held in memory and
+        # outlives the rows it describes, so without it the header kept
+        # naming a folder whose scan no longer existed anywhere.
+        _, db5, eng5 = engine_for(tmp, "forget")
+        tree5 = os.path.join(tmp, "tree5")
+        make_tree(tree5, pairs=5)
+        eng5.start(tree5)
+        wait_idle(eng5)
+        check("after a scan the status names the folder",
+              eng5.status()["root"] == tree5, str(eng5.status()["root"]))
+        check("forgetting is allowed when nothing runs", eng5.forget() is True)
+        check("and the folder is gone from the status",
+              eng5.status()["root"] is None, str(eng5.status()["root"]))
+        check("as is the state", eng5.status()["state"] == "idle",
+              eng5.status()["state"])
+
+        eng5.start(tree5)
+        try:
+            check("a running scan is not forgotten", eng5.forget() is False)
+            check("and it is still named",
+                  eng5.status()["root"] == tree5, str(eng5.status()["root"]))
+        finally:
+            eng5.cancel()
+            wait_idle(eng5)
+
         print("\nand the obvious refusals")
         check("resuming when there is nothing parked fails clearly",
               not_ok(lambda: app.scanner.resume(), ValueError))

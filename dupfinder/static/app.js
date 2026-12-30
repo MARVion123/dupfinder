@@ -1005,12 +1005,24 @@
       .then(function (r) {
         toast("Database emptied — " + fmtNum(r.rows) + " rows removed, "
               + fmtBytes(r.bytes_before) + " → " + fmtBytes(r.bytes_after));
-        // Everything on screen refers to rows that no longer exist.
+        // Everything on screen refers to rows that no longer exist - and
+        // that includes the paths. Somebody emptying the database is
+        // usually doing it so that nothing points at those folders any
+        // more, so the ones the UI was holding go too: the folder "Run
+        // again" would rescan, the one the picker would open at, and both
+        // sides of a folder comparison. Leaving them meant the header read
+        // "Ready · /volume1/photo" about a scan that no longer existed.
         state.scanId = null;
         state.groups = [];
         state.total = 0;
         state.detail = {};
         state.selected = {};
+        state.lastRoot = null;
+        state.pickPath = "";
+        state.sideA = state.sideB = "";
+        $("compareBar").classList.add("hidden");
+        renderCompareBar();
+        $("fSearch").value = "";
         // loadGroups rather than renderGrid: the summary tiles above the table
         // are filled from its response, and rendering alone left them showing
         // the counts of groups that no longer exist.
