@@ -292,6 +292,11 @@ async function run() {
       return { href: a.getAttribute("href"), target: a.getAttribute("target"),
                rel: a.getAttribute("rel") || "", text: a.textContent.trim() };
     });
+    // Which build is on the box, without a shell or curl.
+    const running = (await (await fetch(`${BASE}/api/status`)).json()).version;
+    const shown = (await page.locator("#settingsVersion").innerText()).trim();
+    step("the settings dialog names the running version",
+      !!running && shown === `Version ${running}`, shown);
     step("the settings dialog carries the tip jar", jar !== null);
     step("and it points at the right place",
       jar && jar.href === "https://buymeacoffee.com/marvion", jar && jar.href);

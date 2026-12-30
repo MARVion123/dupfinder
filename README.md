@@ -633,7 +633,8 @@ python3 -m dupfinder report --top 25
 
 ## Configure
 
-Settings live in `<data-dir>/config.json` and are editable from the ⚙ dialog.
+Settings live in `<data-dir>/config.json` and are editable from the ⚙ dialog,
+which also names the running version and build at the top.
 The defaults that matter:
 
 | Key | Default | Notes |
