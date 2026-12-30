@@ -41,19 +41,22 @@ def check(label: str, ok: bool, detail: str = "") -> None:
         FAILURES.append(label)
 
 
-def ai_verdicts(db, answer):
+def ai_verdicts(db, answer, keep_path=None):
     """Feed one exact group and the model's `answer` {path: action} through
-    the AI engine; return what ends up in the database."""
+    the AI engine; return the verdicts and the row that end up in the database.
+
+    keep_path defaults to the copy the verdicts keep; pass another one for an
+    answer that contradicts itself. The row's keep_file_id comes as a path."""
     now = time.time()
     scan = make_scan(db, [[(path, 5000, now) for path in answer]])
     config = {"keep_prefers": "oldest", "ai_model": "claude-opus-5",
               "ai_effort": "high", "ai_batch_size": 12, "ai_max_groups": 300}
     engine = ai.AIEngine(db, config)
     groups = engine._collect(scan, None)
-    keep = next((p for p, a in answer.items() if a == "keep"), "")
+    keep = keep_path or next((p for p, a in answer.items() if a == "keep"), "")
     suggestion = SimpleNamespace(
         group_id=groups[0]["group_id"], keep_path=keep, confidence=90,
-        summary="s", merge_plan="m",
+        summary="model summary", merge_plan="model plan",
         verdicts=[SimpleNamespace(path=p, action=a, reason="r")
                   for p, a in answer.items()])
 
@@ -67,7 +70,22 @@ def ai_verdicts(db, answer):
     engine._run(scan, groups)
     check("the batch went through", engine._status["error"] is None,
           str(engine._status["error"]))
-    return verdicts_of(db, scan)
+    row = dict(db.one(
+        """SELECT s.summary, s.merge_plan, s.confidence, f.path AS keep
+           FROM suggestions s LEFT JOIN files f ON f.id = s.keep_file_id
+           WHERE s.scan_id=?""", (scan,)))
+    return verdicts_of(db, scan), row
+
+
+def untouched(row, keep):
+    return row == {"summary": "model summary", "merge_plan": "model plan",
+                   "confidence": 90, "keep": keep}
+
+
+def set_aside(row):
+    """Nothing of the model's advice is left in the row."""
+    return ("model" not in row["summary"] + row["merge_plan"]
+            and row["confidence"] is None)
 
 
 def cli_scan(tmp, prefer):
@@ -109,20 +127,42 @@ def main() -> int:
               "Never choose it as keep_path while the group has a copy outside"
               in ai.SYSTEM_PROMPT)
 
-        print("\nand an answer that ignores them is held back")
-        v = ai_verdicts(db, {backup: "keep", original: "delete"})
-        check("the original is not offered for deletion",
-              v[original] == "review", str(v))
-        v = ai_verdicts(db, {original: "keep", backup: "delete"})
-        check("nor is the backup", v == {original: "keep", backup: "review"}, str(v))
+        print("\nan answer that ignores them is held back, advice and all")
+        v, row = ai_verdicts(db, {backup: "keep", original: "delete"})
+        check("neither copy is kept or offered for deletion",
+              v == {backup: "review", original: "review"}, str(v))
+        check("the backup is not stored as the copy to keep",
+              row["keep"] is None, str(row))
+        check("the model's summary, plan and confidence are gone",
+              set_aside(row), str(row))
+
+        v, row = ai_verdicts(db, {backup: "keep", original: "review"})
+        check("the same when the model only doubts the original",
+              row["keep"] is None and set_aside(row), str(row))
+
+        v, row = ai_verdicts(db, {original: "keep", backup: "delete"}, keep_path=backup)
+        check("a contradictory answer stores the original it keeps",
+              v == {original: "keep", backup: "review"}
+              and row["keep"] == original and set_aside(row), "%s %s" % (v, row))
 
         print("\neverything else passes through")
-        v = ai_verdicts(db, {other: "keep", original: "delete", backup: "review"})
+        v, row = ai_verdicts(db, {original: "keep", backup: "delete"})
+        check("the backup becomes review, the advice stays",
+              v == {original: "keep", backup: "review"} and untouched(row, original),
+              "%s %s" % (v, row))
+        v, row = ai_verdicts(db, {other: "keep", original: "delete", backup: "review"})
         check("a second original may go when the first is kept",
-              v == {other: "keep", original: "delete", backup: "review"}, str(v))
-        v = ai_verdicts(db, {other: "keep", original: "delete"})
+              v == {other: "keep", original: "delete", backup: "review"}
+              and untouched(row, other), "%s %s" % (v, row))
+        v, row = ai_verdicts(db, {other: "keep", original: "delete"})
         check("a group without backups is untouched",
-              v == {other: "keep", original: "delete"}, str(v))
+              v == {other: "keep", original: "delete"} and untouched(row, other),
+              "%s %s" % (v, row))
+        second = "/volume1/archive/a.jpg"
+        v, row = ai_verdicts(db, {backup: "keep", second: "delete"})
+        check("among backups alone one may be the copy to keep",
+              v == {backup: "keep", second: "review"} and untouched(row, backup),
+              "%s %s" % (v, row))
 
         print("\nthe local rules never prefer a backup either")
         now = time.time()

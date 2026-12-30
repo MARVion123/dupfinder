@@ -310,28 +310,35 @@ def heuristic_suggestions(db, scan_id: int, group_ids=None, prefer="oldest") -> 
     return len(pending)
 
 
-def _guard_backups(files, verdicts) -> None:
+def _guard_backups(files, verdicts, keep_id):
     """Hold the model to the backup rule the local engine follows.
 
     A backup copy is never offered for deletion. And if only backup copies
-    would be kept, nothing outside them is offered either: that would delete
-    the original and leave the redundant copy. Both become "review", so the
-    decision stays with the user. The prompt asks for this; a prompt is not a
-    guarantee.
+    would be kept while the group has a copy outside them, that copy is not
+    offered either: it would delete the original and leave the redundant one.
+    Everything becomes "review" then, so the decision stays with the user. The
+    prompt asks for this; a prompt is not a guarantee.
+
+    Returns (keep_id, overruled). overruled means the model's advice was for
+    a backup, so its summary and merge plan must not be shown either.
     """
     backups = {str(f["id"]) for f in files if PROTECTED_DIRS.search(f["path"].lower())}
-    original_kept = any(v["action"] == "keep" and fid not in backups
-                        for fid, v in verdicts.items())
+    kept = [fid for fid, v in verdicts.items()
+            if v["action"] == "keep" and fid not in backups]
+    overruled = 0 < len(backups) < len(files) and bool(
+        str(keep_id) in backups or (verdicts and not kept))
     for fid, verdict in verdicts.items():
-        if verdict["action"] != "delete":
-            continue
         if fid in backups:
-            verdict.update(action="review", reason=(
-                "Lives under a backup/archive path - redundancy may be intentional."))
-        elif backups and not original_kept:
+            if verdict["action"] == "delete" or (overruled and not kept):
+                verdict.update(action="review", reason=(
+                    "Lives under a backup/archive path - redundancy may be intentional."))
+        elif overruled and not kept:
             verdict.update(action="review", reason=(
                 "The only copy suggested to keep is a backup - confirm this is "
                 "not the original."))
+    if overruled:
+        keep_id = int(kept[0]) if kept else None
+    return keep_id, overruled
 
 
 # --------------------------------------------------------------------------
@@ -631,8 +638,16 @@ class AIEngine:
                     "action": "keep",
                     "reason": "Kept automatically - a group must retain one copy.",
                 }
-            _guard_backups(group["files"], verdicts)
-            keep_file_id = path_to_id.get(suggestion.keep_path)
+            keep_file_id, overruled = _guard_backups(
+                group["files"], verdicts, path_to_id.get(suggestion.keep_path))
+            confidence = int(suggestion.confidence)
+            summary, merge_plan = suggestion.summary[:200], suggestion.merge_plan
+            if overruled:
+                # All three describe the advice that was just set aside.
+                confidence = None
+                summary = "Check by hand - the AI favoured a backup copy"
+                merge_plan = ("None. The AI's plan was built around a backup copy "
+                              "and is not shown; decide which copy to keep first.")
             self.db.execute(
                 """INSERT INTO suggestions(group_id,scan_id,source,keep_file_id,
                        confidence,summary,merge_plan,verdicts,created_at)
@@ -643,6 +658,5 @@ class AIEngine:
                        merge_plan=excluded.merge_plan, verdicts=excluded.verdicts,
                        created_at=excluded.created_at""",
                 (suggestion.group_id, scan_id, "ai", keep_file_id,
-                 int(suggestion.confidence), suggestion.summary[:200],
-                 suggestion.merge_plan, json.dumps(verdicts), now),
+                 confidence, summary, merge_plan, json.dumps(verdicts), now),
             )
