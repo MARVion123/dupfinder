@@ -24,7 +24,7 @@ from typing import List, Literal, Optional
 SYSTEM_PROMPT = """You are helping a Synology NAS owner clean up duplicate files.
 
 For each group of duplicate or near-duplicate files you receive metadata only \
-(paths, sizes, modification times, similarity scores). You never see file \
+(paths, sizes, dates, similarity scores). You never see file \
 contents and you must never assume anything about content beyond what the \
 similarity score states.
 
@@ -32,7 +32,8 @@ For every group decide:
   - keep_path: exactly one path to keep. Prefer the copy in the best-organised \
 location: a curated library folder over Downloads/Temp/Recovered, a shallow \
 canonical path over a deeply nested one, an original filename over one marked \
-"copy", "(1)", "- Kopie", "duplicate" or a trailing "~".
+"copy", "(1)", "- Kopie", "duplicate" or a trailing "~". Weigh age as \
+described under "Which copy counts as the original".
   - verdicts: one entry per path. action is "keep" for the kept copy, "delete" \
 for a copy that is safe to remove, or "review" when you are not confident.
   - merge_plan: if the copies are spread across folders that look like they \
@@ -40,6 +41,22 @@ should be consolidated, describe in one or two sentences what a merge would \
 look like (which folder becomes canonical, what moves where). Otherwise say \
 "No merge needed".
   - confidence: 0-100.
+
+Which copy counts as the original:
+  - keep_prefers in the input is the owner's setting: "oldest" means keep the \
+original, "newest" means keep the latest version.
+  - Compare the copies by "date", and only within their own group. date_source \
+says where it comes from: "content" is the date inside the file (EXIF or video \
+container), which survives copying; "file_timestamp" is the modification time, \
+used where the file carries no date of its own. "modified" is context only; do \
+not rank by it.
+  - The copy at the preferred end outranks one that merely sits in a \
+better-looking or shallower folder. It loses to a copy marker in its own \
+filename and to sitting in Downloads/Temp/Recovered, and it never overrides the rules below, including the one about \
+backup and archive paths.
+  - When the dates in a group are equal, age says nothing: decide by location \
+and filename.
+  - When age decided, say so in the reason for the kept copy.
 
 Be conservative. Rules you must follow:
   - Mark "review", never "delete", when similarity is below 100 and the paths \
@@ -141,6 +158,17 @@ def age_bonus(when: float, oldest: float, newest: float, prefer: str) -> float:
     return AGE_WEIGHT * (position if prefer == "newest" else (1.0 - position))
 
 
+def copy_date(row) -> float:
+    """When this copy came into being, for both engines.
+
+    taken_at is read from EXIF or a video container and survives copying;
+    mtime is the file's own timestamp and says only when it was last written,
+    which copy tools set as they please. So the content date wins wherever it
+    exists.
+    """
+    return row["taken_at"] or row["mtime"]
+
+
 def heuristic_suggestions(db, scan_id: int, group_ids=None, prefer="oldest") -> int:
     """Write a suggestion row for every group. Returns the number written.
 
@@ -183,11 +211,7 @@ def heuristic_suggestions(db, scan_id: int, group_ids=None, prefer="oldest") -> 
         members = members_by_group.get(group["id"], [])
         if len(members) < 2:
             continue
-        # When each copy came into being. taken_at is read from EXIF or a video
-        # container and survives copying; mtime is the file's own timestamp and
-        # says only when it was last written, which copy tools set as they
-        # please. So the content date wins wherever it exists.
-        when = {r["id"]: (r["taken_at"] or r["mtime"]) for r in members}
+        when = {r["id"]: copy_date(r) for r in members}
         oldest, newest = min(when.values()), max(when.values())
         ranked = sorted(
             members,
@@ -292,6 +316,10 @@ def _schema_models():
         suggestions: List[GroupSuggestion]
 
     return SuggestionBatch
+
+
+def _stamp(when: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(when))
 
 
 class AIEngine:
@@ -411,7 +439,8 @@ class AIEngine:
         out = []
         for group in rows:
             members = self.db.query(
-                """SELECT f.id, f.path, f.size, f.mtime, m.similarity
+                """SELECT f.id, f.path, f.size, f.mtime, f.taken_at,
+                          m.similarity
                    FROM group_members m JOIN files f ON f.id=m.file_id
                    WHERE m.group_id=? AND f.status='present'""",
                 (group["id"],),
@@ -428,8 +457,12 @@ class AIEngine:
                         "id": m["id"],
                         "path": m["path"],
                         "size_bytes": m["size"],
-                        "modified": time.strftime(
-                            "%Y-%m-%d", time.localtime(m["mtime"])),
+                        # To the second: copies made on the same day are
+                        # common, and a bare day would make them look tied.
+                        "date": _stamp(copy_date(m)),
+                        "date_source": ("content" if m["taken_at"]
+                                        else "file_timestamp"),
+                        "modified": _stamp(m["mtime"]),
                         "similarity_to_group": round(m["similarity"], 1),
                     }
                     for m in members
@@ -472,7 +505,9 @@ class AIEngine:
 
     def _process(self, client, scan_id, batch):
         SuggestionBatch = _schema_models()
-        payload = json.dumps({"groups": batch}, indent=1)
+        # Only the explicit "newest" flips the direction, as in age_bonus.
+        prefer = "newest" if self.config["keep_prefers"] == "newest" else "oldest"
+        payload = json.dumps({"keep_prefers": prefer, "groups": batch}, indent=1)
         user_text = (
             "Here are %d duplicate groups from a NAS scan. Decide what to keep, "
             "what is safe to delete, and how a merge would look.\n\n%s"

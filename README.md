@@ -274,7 +274,8 @@ proposes which single copy to keep, which are safe to delete, which need a
 human look, and what a **merge across folders** would look like. It is told to
 be conservative: never propose deleting a whole group, always flag anything
 under a `backup`/`archive`/`snapshot` path, and mark sub-100% matches as
-*review* when the paths suggest deliberately different versions.
+*review* when the paths suggest deliberately different versions. It also gets
+your *Which copy to keep* setting and the date of each copy, described below.
 
 When no API key is configured the same UI is filled by a local rule engine
 (path depth, folder quality, `copy`/`(1)`/`~` markers, age), so the app is fully
@@ -282,8 +283,9 @@ usable offline.
 
 **Which copy counts as the original.** *Settings → Which copy to keep* decides:
 the **oldest** (default — "keep the original") or the **newest** ("keep the
-latest version"). Both are legitimate; a photo library wants the first, a
-folder of working documents the second.
+latest version"), for the rule engine and for the AI suggestions alike. Both are
+legitimate; a photo library wants the first, a folder of working documents the
+second.
 
 The date comes from inside the file wherever there is one — EXIF for photos,
 the container date for video — because that survives copying. A file's own
