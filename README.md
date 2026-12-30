@@ -205,13 +205,13 @@ all of it. What a resume actually costs is one more pass over the directory
 tree and the arithmetic of grouping — minutes, against the hours the hashing
 took.
 
-Hashes reach the disk as they are computed, in batches of 400, and the
-database runs in WAL mode — so a pause, a cancel or a power cut keeps
-everything up to that point, and the batch in progress is written out on the
-way down rather than discarded. That last part was wrong until build 0025:
-the final flush sat outside the `try/finally`, so a pause threw away up to
-399 signatures that had already been paid for. For video, each of those is
-three ffmpeg seeks.
+Hashes reach the disk as they are computed, in batches of 400 or every fifteen
+seconds, whichever comes first, and the database runs in WAL mode. A pause or
+a cancel writes out the batch in progress on the way down; a power cut costs
+the last seconds, and in the near-duplicate pass the 256 files that are in the
+workers' hands. Up to build 0034 only the near-duplicate pass did that: a pause
+during full hashing threw away up to 399 finished files, which for films is
+hours of reading. `tests/test_saved_work.py` pauses every pass and counts.
 
 **A restart on a schedule is the case this was built for.** A NAS that
 reboots every Sunday night would otherwise need a trip to the browser every

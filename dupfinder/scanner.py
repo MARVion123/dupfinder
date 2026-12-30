@@ -39,6 +39,11 @@ BATCH = 400
 # small enough that progress keeps moving and a cancel is noticed promptly.
 FUZZY_CHUNK = 256
 
+# Finished hashes are written out at least this often. Counting files alone is
+# not enough: 400 films are hours of reading, and a power cut or a stopped
+# service gets no chance to save what is still in memory.
+SAVE_SECONDS = 15
+
 
 def _cpu_count() -> int:
     """Cores this process may actually use, not what the box advertises."""
@@ -97,6 +102,48 @@ PHASES = [
     ("fuzzy", "Near-duplicate analysis"),
     ("group", "Building result groups"),
 ]
+
+
+class _Pending:
+    """Finished work on its way to the database, written in batches.
+
+    One commit per file would cost more than the hashing on rotating disks, so
+    results are collected - up to BATCH files or SAVE_SECONDS, whichever comes
+    first. Leaving the `with` block writes the rest, also when a pause or an
+    error is what ended it.
+    """
+
+    def __init__(self, db, column):
+        self.db = db
+        self.sql = "UPDATE files SET %s=? WHERE id=?" % column
+        self.updates = []       # (value, file id)
+        self.cached = []        # rows for Database.cache_put_many
+        self._saved = time.time()
+
+    def save_if_due(self):
+        if (len(self.updates) >= BATCH
+                or time.time() - self._saved >= SAVE_SECONDS):
+            self.save()
+
+    def save(self):
+        self.db.cache_put_many(self.cached)
+        self.cached = []
+        if self.updates:
+            self.db.executemany(self.sql, self.updates)
+            self.updates = []
+        self._saved = time.time()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.save()
+            return
+        try:
+            self.save()
+        except Exception:       # noqa: BLE001 - must not mask the real error
+            pass
 
 
 class _UnionFind:
@@ -591,7 +638,7 @@ class ScanEngine:
             indices, sample_size)
 
         if not sample:
-            return {i: (returned[i], None) for i in indices}
+            return {i: (returned[i], None, None) for i in indices}
 
         ours = dict(zip(sample, self._run_locally(pool, [jobs[i] for i in sample])))
         bad = [i for i in sample if ours[i][0] != returned[i]]
@@ -984,34 +1031,26 @@ class ScanEngine:
         self._phase("quick", len(file_ids))
         if not file_ids:
             return []
-        updates = []
-        cached_rows = []
-        for row in self._iter_files(file_ids, "id,path,size,mtime"):
-            self._abort_if_cancelled()
-            self._set(current=row["path"])
-            cached = self.db.cache_get(row["path"], row["size"], row["mtime"])
-            value = cached["quick"] if cached and cached["quick"] else None
-            if value:
-                self._bump("cache_hits")
-            else:
-                try:
-                    value = hashing.quick_hash(row["path"], row["size"])
-                except OSError:
-                    value = None
+        with _Pending(self.db, "quick") as pending:
+            for row in self._iter_files(file_ids, "id,path,size,mtime"):
+                self._abort_if_cancelled()
+                self._set(current=row["path"])
+                cached = self.db.cache_get(row["path"], row["size"], row["mtime"])
+                value = cached["quick"] if cached and cached["quick"] else None
+                if value:
+                    self._bump("cache_hits")
                 else:
-                    cached_rows.append(
-                        (row["path"], row["size"], row["mtime"], value, None, None, None))
-            if value:
-                updates.append((value, row["id"]))
-            self._bump("done")
-            if len(updates) >= BATCH:
-                self.db.executemany("UPDATE files SET quick=? WHERE id=?", updates)
-                self.db.cache_put_many(cached_rows)
-                updates = []
-                cached_rows = []
-        if updates:
-            self.db.executemany("UPDATE files SET quick=? WHERE id=?", updates)
-        self.db.cache_put_many(cached_rows)
+                    try:
+                        value = hashing.quick_hash(row["path"], row["size"])
+                    except OSError:
+                        value = None
+                    else:
+                        pending.cached.append(
+                            (row["path"], row["size"], row["mtime"], value))
+                if value:
+                    pending.updates.append((value, row["id"]))
+                self._bump("done")
+                pending.save_if_due()
 
         rows = self.db.query(
             """SELECT id FROM files WHERE scan_id=? AND quick IS NOT NULL
@@ -1028,39 +1067,31 @@ class ScanEngine:
         self._phase("md5", len(file_ids))
         if not file_ids:
             return {}
-        updates = []
-        cached_rows = []
-        for row in self._iter_files(file_ids, "id,path,size,mtime"):
-            self._abort_if_cancelled()
-            self._set(current=row["path"])
-            cached = self.db.cache_get(row["path"], row["size"], row["mtime"])
-            value = cached["md5"] if cached and cached["md5"] else None
-            if value:
-                self._bump("cache_hits")
-                self._bump("bytes_hashed", row["size"])
-            else:
-                try:
-                    value = hashing.full_md5(
-                        row["path"], self._cancel,
-                        progress=lambda n: self._bump("bytes_hashed", n),
-                    )
-                except OSError:
-                    value = None
+        with _Pending(self.db, "md5") as pending:
+            for row in self._iter_files(file_ids, "id,path,size,mtime"):
+                self._abort_if_cancelled()
+                self._set(current=row["path"])
+                cached = self.db.cache_get(row["path"], row["size"], row["mtime"])
+                value = cached["md5"] if cached and cached["md5"] else None
+                if value:
+                    self._bump("cache_hits")
+                    self._bump("bytes_hashed", row["size"])
                 else:
-                    cached_rows.append(
-                        (row["path"], row["size"], row["mtime"], None, value, None, None))
-            if value:
-                updates.append((value, row["id"]))
-                self._bump("files_hashed")
-            self._bump("done")
-            if len(updates) >= BATCH:
-                self.db.executemany("UPDATE files SET md5=? WHERE id=?", updates)
-                self.db.cache_put_many(cached_rows)
-                updates = []
-                cached_rows = []
-        if updates:
-            self.db.executemany("UPDATE files SET md5=? WHERE id=?", updates)
-        self.db.cache_put_many(cached_rows)
+                    try:
+                        value = hashing.full_md5(
+                            row["path"], self._cancel,
+                            progress=lambda n: self._bump("bytes_hashed", n),
+                        )
+                    except OSError:
+                        value = None
+                    else:
+                        pending.cached.append(
+                            (row["path"], row["size"], row["mtime"], None, value))
+                if value:
+                    pending.updates.append((value, row["id"]))
+                    self._bump("files_hashed")
+                self._bump("done")
+                pending.save_if_due()
 
         rows = self.db.query(
             """SELECT md5, size, GROUP_CONCAT(id) AS ids FROM files
@@ -1087,37 +1118,44 @@ class ScanEngine:
 
         meta = self._verify_meta([i for ids in md5_groups.values() for i in ids])
         pending: list = []
-        for (digest, size), ids in md5_groups.items():
-            self._abort_if_cancelled()
-            # Split into byte-identical clusters. Almost always one cluster.
-            clusters: list[list[int]] = []
-            for fid in ids:
+        saved = time.time()
+        try:
+            for (digest, size), ids in md5_groups.items():
                 self._abort_if_cancelled()
-                info = meta.get(fid)
-                path = info["path"] if info else None
-                self._set(current=path or "")
-                self._bump("done")
-                if not path or not os.path.exists(path):
-                    continue
-                placed = False
-                for cluster in clusters:
-                    ref = meta.get(cluster[0])
-                    if not ref:
+                # Split into byte-identical clusters. Almost always one cluster.
+                clusters: list[list[int]] = []
+                for fid in ids:
+                    self._abort_if_cancelled()
+                    info = meta.get(fid)
+                    path = info["path"] if info else None
+                    self._set(current=path or "")
+                    self._bump("done")
+                    if not path or not os.path.exists(path):
                         continue
-                    if self._same_bytes(ref, info, pending):
-                        cluster.append(fid)
-                        placed = True
-                        break
-                if not placed:
-                    clusters.append([fid])
-                if len(pending) >= BATCH:
-                    self.db.verify_put_many(pending)
-                    pending = []
-            for i, cluster in enumerate(clusters):
-                if len(cluster) > 1:
-                    sig = digest if i == 0 else "%s#%d" % (digest, i)
-                    result.append((sig, True, cluster))
-        self.db.verify_put_many(pending)
+                    placed = False
+                    for cluster in clusters:
+                        ref = meta.get(cluster[0])
+                        if not ref:
+                            continue
+                        if self._same_bytes(ref, info, pending):
+                            cluster.append(fid)
+                            placed = True
+                            break
+                    if not placed:
+                        clusters.append([fid])
+                    if (len(pending) >= BATCH
+                            or time.time() - saved >= SAVE_SECONDS):
+                        self.db.verify_put_many(pending)
+                        pending = []
+                        saved = time.time()
+                for i, cluster in enumerate(clusters):
+                    if len(cluster) > 1:
+                        sig = digest if i == 0 else "%s#%d" % (digest, i)
+                        result.append((sig, True, cluster))
+        finally:
+            # A proof is two complete reads; a pause must not cost the ones
+            # that are done.
+            self.db.verify_put_many(pending)
         return result
 
     def _verify_meta(self, ids):
@@ -1251,6 +1289,7 @@ class ScanEngine:
         info = {}
         updates = []
         cached_rows = []
+        saved = time.time()
         # The CTPH loop is pure Python, so it holds the GIL and threads buy
         # nothing here - this is the one pass that needs separate processes.
         pool = self._open_pool(sum(1 for _r, _i, w in candidates if w))
@@ -1323,7 +1362,8 @@ class ScanEngine:
                         "name": row["name"], "ext": sys.intern(row["ext"] or ""),
                         "size": row["size"], "fuzzy": fz, "dhash": dh,
                     }
-                if len(updates) >= BATCH:
+                if len(updates) >= BATCH or time.time() - saved >= SAVE_SECONDS:
+                    saved = time.time()
                     self.db.executemany(
                         "UPDATE files SET fuzzy=?, dhash=?, "
                         "taken_at=COALESCE(?, taken_at) WHERE id=?", updates)

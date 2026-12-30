@@ -43,6 +43,9 @@ jobs:
       - name: Pausing a scan and carrying it on
         run: python3 tests/test_pause_resume.py
 
+      - name: Finished work is saved, and only while it is still true
+        run: python3 tests/test_saved_work.py
+
       - name: What the near-duplicate pass reports while it runs
         run: python3 tests/test_progress.py
 
