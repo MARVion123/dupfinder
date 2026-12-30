@@ -214,7 +214,12 @@ class ScanEngine:
         # Whether the interrupt now in flight is a pause or a stop. Set by
         # whoever asks for it; read once, in the Cancelled branch.
         self._paused = False
-        self._status = {
+        self._status = self._blank_status()
+
+    @staticmethod
+    def _blank_status() -> dict:
+        """The status of an engine that has not scanned anything yet."""
+        return {
             "state": "idle",
             "scan_id": None,
             "root": None,
@@ -241,6 +246,23 @@ class ScanEngine:
         }
 
     # -- public API ----------------------------------------------------
+    def forget(self) -> bool:
+        """Drop what the last scan left in memory. False while one is running.
+
+        The status outlives the rows it describes. Emptying the database
+        removes every scan, and the header went on reading "Ready ·
+        /volume1/photo · 2h 21m" from this dictionary - naming a folder whose
+        scan no longer exists anywhere. Someone emptying the database is
+        usually doing it so that nothing points at those paths any more, and
+        a line in the header that still does is the one place they cannot
+        reach.
+        """
+        if self.is_running():
+            return False
+        with self._lock:
+            self._status = self._blank_status()
+        return True
+
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 

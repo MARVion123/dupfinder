@@ -308,6 +308,23 @@ class AIEngine:
             "error": None, "model": None, "started_at": None, "finished_at": None,
         }
 
+    def forget(self) -> bool:
+        """Drop the last run's status. False while one is in flight.
+
+        It names a scan_id, and after the database is emptied that scan no
+        longer exists - including the error from a run against it, which
+        would otherwise keep being reported about nothing.
+        """
+        if self.is_running():
+            return False
+        with self._lock:
+            self._status = {
+                "state": "idle", "scan_id": None, "done": 0, "todo": 0,
+                "error": None, "model": None, "started_at": None,
+                "finished_at": None,
+            }
+        return True
+
     # -- availability ---------------------------------------------------
     def availability(self) -> dict:
         try:

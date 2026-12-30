@@ -596,6 +596,38 @@ async function run() {
       "fuzzy_max_bytes survived");
     await shot("13-database-emptied");
     await page.click("#modalSettings [data-close]");
+    await page.waitForSelector("#modalSettings.hidden", { state: "attached" });
+
+    // The point of emptying is usually that nothing points at those folders
+    // any more. The rows went, but the scanner's in-memory status outlived
+    // them, so the header kept reading "Ready · /volume1/..." about a scan
+    // that no longer existed - and "Run again" still offered to rescan it.
+    let traces = null;
+    for (let i = 0; i < 40; i++) {
+      traces = await page.evaluate(() => ({
+        subtitle: document.getElementById("scanSubtitle").textContent.trim(),
+        rescanShown: !document.getElementById("btnRescan").classList.contains("hidden"),
+        rows: document.querySelectorAll("tr.group-row").length,
+        compareShown: !document.getElementById("compareBar").classList.contains("hidden"),
+        sideA: document.getElementById("cbPathA").textContent.trim(),
+        search: document.getElementById("fSearch").value,
+      }));
+      if (traces.subtitle === "No scan yet") break;
+      await page.waitForTimeout(250);
+    }
+    const apiRoot = (await (await fetch(`${BASE}/api/status`)).json()).scan.root;
+
+    step("the header no longer names the folder that was scanned",
+      traces.subtitle === "No scan yet", traces.subtitle);
+    step("and the server has stopped reporting it too",
+      apiRoot === null || apiRoot === "", String(apiRoot));
+    step("Run again does not offer a scan that no longer exists",
+      traces.rescanShown === false);
+    step("the results table is empty", traces.rows === 0, `${traces.rows} rows`);
+    step("the folder comparison is cleared", !traces.compareShown
+      && traces.sideA === "choose a folder…", `${traces.sideA}`);
+    step("and the path search is cleared", traces.search === "",
+      traces.search);
 
   } catch (err) {
     // Capture the page as it was when the step failed, before tearing down.

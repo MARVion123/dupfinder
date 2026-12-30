@@ -303,6 +303,12 @@ class App:
 
         before = self.db.usage()["bytes_on_disk"]
         removed = self.db.clear(keep_cache=keep_cache)
+        # The in-memory status of both engines describes rows that are gone.
+        # Leaving it there kept the header naming the folder of a scan that
+        # no longer exists - the one trace somebody emptying the database
+        # has no way to clear.
+        self.scanner.forget()
+        self.ai.forget()
         # Deleting rows only frees pages inside the file; without this the
         # database keeps its old size and nothing looks like it happened.
         self.db.vacuum()
