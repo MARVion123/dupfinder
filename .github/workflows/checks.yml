@@ -34,6 +34,9 @@ jobs:
       - name: The rule engine keeps the right copy, cheaply
         run: python3 tests/test_suggestions.py
 
+      - name: What the AI pass is told, without calling the API
+        run: python3 tests/test_ai_request.py
+
       - name: One tree compared against another
         run: python3 tests/test_compare_trees.py
 
