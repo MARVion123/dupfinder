@@ -43,6 +43,9 @@ jobs:
       - name: Folders whose names differ only by an addition
         run: python3 tests/test_folder_names.py
 
+      - name: Linking instead of deleting, with more than two copies
+        run: python3 tests/test_link_files.py
+
       - name: Pausing a scan and carrying it on
         run: python3 tests/test_pause_resume.py
 
