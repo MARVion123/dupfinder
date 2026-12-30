@@ -6,7 +6,8 @@ Five escalating passes, each one cheaper than the next is expensive:
   2. size      - only sizes that occur more than once can be duplicates
   3. quick     - md5 of head+tail+size, 128 KiB per file
   4. md5       - full content hash of whatever survived
-  5. verify    - byte-for-byte proof of every md5 match (optional, on by default)
+  5. verify    - byte-for-byte proof of every md5 match (optional, on by default);
+                 mostly done by pass 4, which compares what it reads anyway
   6. fuzzy     - CTPH + perceptual hashing to rate *near* duplicates
 
 There is no time limit and no file-count limit. A scan can run for days; it
@@ -104,6 +105,15 @@ PHASES = [
 ]
 
 
+def _unchanged(row) -> bool:
+    """Is this still the file the index describes?"""
+    try:
+        st = os.stat(row["path"])
+    except OSError:
+        return False
+    return st.st_size == row["size"] and abs(st.st_mtime - row["mtime"]) < 0.001
+
+
 class _Pending:
     """Finished work on its way to the database, written in batches.
 
@@ -118,6 +128,7 @@ class _Pending:
         self.sql = "UPDATE files SET %s=? WHERE id=?" % column
         self.updates = []       # (value, file id)
         self.cached = []        # rows for Database.cache_put_many
+        self.proofs = []        # rows for Database.verify_put_many
         self._saved = time.time()
 
     def save_if_due(self):
@@ -128,6 +139,8 @@ class _Pending:
     def save(self):
         self.db.cache_put_many(self.cached)
         self.cached = []
+        self.db.verify_put_many(self.proofs)
+        self.proofs = []
         if self.updates:
             self.db.executemany(self.sql, self.updates)
             self.updates = []
@@ -309,6 +322,8 @@ class ScanEngine:
         # and matched; once it is caught out it is not asked again this scan.
         self._helper_trusted = True
         self._helper_proved = False
+        # Files the full-hash pass of this scan has already compared.
+        self._proven = set()
         # Whether the interrupt now in flight is a pause or a stop. Set by
         # whoever asks for it; read once, in the Cancelled branch.
         self._paused = False
@@ -715,7 +730,8 @@ class ScanEngine:
             self._walk(scan_id, root, opts)
             candidates = self._by_size(scan_id, opts)
             candidates = self._quick_pass(scan_id, candidates)
-            md5_groups = self._md5_pass(scan_id, candidates)
+            md5_groups = self._md5_pass(
+                scan_id, candidates, verify=bool(opts.get("verify_bytes")))
             exact = self._verify_pass(scan_id, md5_groups, opts)
             # Publish the exact groups now rather than at the end. They are
             # already proven byte for byte, and the near-duplicate pass that
@@ -1057,41 +1073,29 @@ class ScanEngine:
                AND (size, quick) IN (
                    SELECT size, quick FROM files
                    WHERE scan_id=? AND quick IS NOT NULL
-                   GROUP BY size, quick HAVING COUNT(*)>1)""",
+                   GROUP BY size, quick HAVING COUNT(*)>1)
+               ORDER BY size DESC, quick, id""",
             (scan_id, scan_id),
         )
         return [r["id"] for r in rows]
 
     # ---- phase 4: full md5 ------------------------------------------
-    def _md5_pass(self, scan_id, file_ids):
+    def _md5_pass(self, scan_id, file_ids, verify=False):
+        """Hash what the quick pass could not tell apart.
+
+        With `verify` the files of one candidate group are read side by side
+        and compared with the first of them on the way. The verify pass asks
+        for exactly those pairs next and finds them proven, instead of reading
+        both files a second time.
+        """
         self._phase("md5", len(file_ids))
+        self._proven = set()
         if not file_ids:
             return {}
         with _Pending(self.db, "md5") as pending:
-            for row in self._iter_files(file_ids, "id,path,size,mtime"):
+            for rows in self._candidate_groups(file_ids):
                 self._abort_if_cancelled()
-                self._set(current=row["path"])
-                cached = self.db.cache_get(row["path"], row["size"], row["mtime"])
-                value = cached["md5"] if cached and cached["md5"] else None
-                if value:
-                    self._bump("cache_hits")
-                    self._bump("bytes_hashed", row["size"])
-                else:
-                    try:
-                        value = hashing.full_md5(
-                            row["path"], self._cancel,
-                            progress=lambda n: self._bump("bytes_hashed", n),
-                        )
-                    except OSError:
-                        value = None
-                    else:
-                        pending.cached.append(
-                            (row["path"], row["size"], row["mtime"], None, value))
-                if value:
-                    pending.updates.append((value, row["id"]))
-                    self._bump("files_hashed")
-                self._bump("done")
-                pending.save_if_due()
+                self._hash_group(rows, verify, pending)
 
         rows = self.db.query(
             """SELECT md5, size, GROUP_CONCAT(id) AS ids FROM files
@@ -1100,9 +1104,91 @@ class ScanEngine:
             (scan_id,),
         )
         return {
-            (r["md5"], r["size"]): [int(x) for x in r["ids"].split(",")]
+            (r["md5"], r["size"]): sorted(int(x) for x in r["ids"].split(","))
             for r in rows
         }
+
+    def _candidate_groups(self, file_ids):
+        """Lists of rows sharing size and quick hash, from ids in that order."""
+        columns = "id,path,size,mtime,quick"
+        group = []
+        for chunk in _chunks(file_ids, 500):
+            rows = {row["id"]: row for row in self._iter_files(chunk, columns)}
+            for fid in chunk:
+                row = rows.get(fid)
+                if row is None:
+                    continue
+                if group and (row["size"], row["quick"]) != (
+                        group[0]["size"], group[0]["quick"]):
+                    yield group
+                    group = []
+                group.append(row)
+        if group:
+            yield group
+
+    def _hash_group(self, rows, verify, pending):
+        def done(row, value):
+            if value:
+                pending.updates.append((value, row["id"]))
+                self._bump("files_hashed")
+            self._bump("done")
+
+        def progress(n):
+            self._bump("bytes_hashed", n)
+
+        todo = []
+        for row in rows:
+            cached = self.db.cache_get(row["path"], row["size"], row["mtime"])
+            if cached and cached["md5"]:
+                self._bump("cache_hits")
+                self._bump("bytes_hashed", row["size"])
+                done(row, cached["md5"])
+            else:
+                todo.append(row)
+
+        def hashed(row, value):
+            if value:
+                pending.cached.append(
+                    (row["path"], row["size"], row["mtime"], None, value))
+            done(row, value)
+            pending.save_if_due()
+
+        if not verify or len(rows) < 2:
+            for row in todo:
+                self._abort_if_cancelled()
+                self._set(current=row["path"])
+                try:
+                    value = hashing.full_md5(row["path"], self._cancel, progress)
+                except OSError:
+                    value = None
+                hashed(row, value)
+            return
+
+        if not todo:
+            return
+        # The first row is the one with the lowest id, which is also the one
+        # the verify pass measures the others against. If it is new, it has to
+        # be compared with every other file, hashed before or not.
+        first = rows[0]
+        wanted = {row["id"] for row in todo}
+        others = rows[1:] if first["id"] in wanted else todo
+        for part in _chunks(others, hashing.SIDE_BY_SIDE - 1):
+            batch = [first] + part
+            self._set(current=part[0]["path"])
+            results = hashing.hash_and_compare(
+                [row["path"] for row in batch], first["size"],
+                [row["id"] in wanted for row in batch], self._cancel, progress)
+            kept = _unchanged(first)
+            for row, (_digest, same) in zip(part, results[1:]):
+                if same and kept and _unchanged(row):
+                    pending.proofs.append(self.db.verify_row(
+                        first["path"], first["size"], first["mtime"],
+                        row["path"], row["size"], row["mtime"], True))
+                    self._proven.add(row["id"])
+            for row, (digest, _same) in zip(batch, results):
+                if row["id"] in wanted:
+                    wanted.discard(row["id"])
+                    hashed(row, digest)
 
     # ---- phase 5: byte verification ---------------------------------
     def _verify_pass(self, scan_id, md5_groups, opts):
@@ -1162,7 +1248,7 @@ class ScanEngine:
         """path, size and mtime per file id - the key material for the cache."""
         out = {}
         for row in self._iter_files(ids, "id,path,size,mtime"):
-            out[row["id"]] = {"path": row["path"], "size": row["size"],
+            out[row["id"]] = {"id": row["id"], "path": row["path"], "size": row["size"],
                               "mtime": row["mtime"]}
         return out
 
@@ -1177,7 +1263,9 @@ class ScanEngine:
         cached = self.db.verify_get(a["path"], a["size"], a["mtime"],
                                     b["path"], b["size"], b["mtime"])
         if cached is not None:
-            self._bump("cache_hits")
+            # Compared minutes ago by the pass before is not "from the cache".
+            if b["id"] not in self._proven:
+                self._bump("cache_hits")
             return cached
         same = hashing.files_identical(a["path"], b["path"], self._cancel)
         pending.append(self.db.verify_row(

@@ -87,6 +87,90 @@ def files_identical(path_a: str, path_b: str, cancel=None) -> bool:
         return False
 
 
+# Files read side by side by hash_and_compare, and the memory they may share.
+# Large portions matter on rotating disks: every switch to the next file is a
+# head movement.
+SIDE_BY_SIDE = 32
+SIDE_BY_SIDE_BYTES = 32 * CHUNK
+SIDE_BY_SIDE_MAX_READ = 8 * CHUNK
+
+
+def hash_and_compare(paths, size, wanted, cancel=None, progress=None):
+    """Levels 2 and 3 in one read: MD5 of each file, and whether it is
+    byte-identical to the first.
+
+    `paths` are at most SIDE_BY_SIDE files of `size` bytes, `wanted` says for
+    each whether its MD5 is needed. Returns one (digest, same) per path.
+    `digest` is None where it was not wanted or the file could not be read.
+    `same` is True only if both files were read to their end, held exactly
+    `size` bytes and never differed. Everything else is None: not proven, which
+    leaves the question to files_identical.
+
+    A file that stops matching is still hashed to the end. The first file is
+    read no further than somebody needs it.
+    """
+    count = len(paths)
+    portion = max(CHUNK, min(SIDE_BY_SIDE_MAX_READ, SIDE_BY_SIDE_BYTES // count))
+    # One byte more than the file should have, so that growth shows up and a
+    # small file does not reserve megabytes.
+    portion = min(portion, size + 1)
+    files = [None] * count
+    hashes = [hashlib.md5() if want else None for want in wanted]
+    length = [0] * count
+    ended = [False] * count
+    failed = [False] * count
+    same = [True] * count
+
+    def read(i):
+        """The next portion; empty at the end and after an error."""
+        if ended[i] or failed[i]:
+            return b""
+        _check(cancel)
+        try:
+            block = files[i].read(portion)
+        except OSError:
+            failed[i] = True
+            return b""
+        if not block:
+            ended[i] = True
+        length[i] += len(block)
+        if hashes[i] is not None:
+            hashes[i].update(block)
+            if progress is not None:
+                progress(len(block))
+        return block
+
+    try:
+        for i, path in enumerate(paths):
+            try:
+                files[i] = open(path, "rb")
+            except OSError:
+                failed[i] = True
+        while True:
+            matching = any(same[i] and not failed[i] for i in range(1, count))
+            first = read(0) if wanted[0] or matching else None
+            for i in range(1, count):
+                if not wanted[i] and not same[i]:
+                    continue
+                block = read(i)
+                if same[i] and block != first:
+                    same[i] = False
+            if all(ended[i] or failed[i] or not (wanted[i] or same[i] and i)
+                   for i in range(count)):
+                break
+    finally:
+        for fh in files:
+            if fh is not None:
+                fh.close()
+
+    whole = [ended[i] and not failed[i] and length[i] == size
+             for i in range(count)]
+    return [(hashes[i].hexdigest() if hashes[i] is not None and not failed[i]
+             else None,
+             True if i and same[i] and whole[i] and whole[0] else None)
+            for i in range(count)]
+
+
 # ---------------------------------------------------------------------------
 # Level 4: context-triggered piecewise hash (fuzzy / CTPH).
 # ---------------------------------------------------------------------------

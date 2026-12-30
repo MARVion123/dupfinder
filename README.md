@@ -25,12 +25,19 @@ one affordable:
 | 2. Size | Only sizes that occur more than once can be duplicates | free |
 | 3. Quick hash | MD5 of first 64 KiB + last 64 KiB + size | 128 KiB read |
 | 4. Full MD5 | Whole-file content hash of whatever survived | full read |
-| 5. Verify | **Byte-for-byte** comparison of every MD5 match | full read |
+| 5. Verify | **Byte-for-byte** comparison of every MD5 match | mostly free: done while pass 4 reads |
 | 6. Fuzzy | CTPH (ssdeep-style), perceptual image hashing, video frame hashing | 2 MiB from the middle |
 
 Pass 5 is the "if not sure, go deeper" step. MD5 collisions are astronomically
 unlikely, but deletion is irreversible, so a match is proven rather than
 assumed. Groups that pass it are marked **✔ verified**.
+
+New duplicates are read once for both. Pass 4 opens the files that share a size
+and a quick hash side by side, hashes each and compares every byte with the
+first of them on the way; pass 5 finds those pairs proven. A pair counts only if
+both files were read to their end, held the indexed number of bytes, and still
+carry the indexed size and mtime afterwards. Anything else — a third variant, a
+file that changed or could not be read — is compared by pass 5 as before.
 
 Pass 6 is what produces a *rating* rather than a yes/no. A pure-Python
 context-triggered piecewise hash scores content similarity 0–100, reading a

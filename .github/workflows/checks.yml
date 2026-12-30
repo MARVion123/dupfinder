@@ -46,6 +46,9 @@ jobs:
       - name: Finished work is saved, and only while it is still true
         run: python3 tests/test_saved_work.py
 
+      - name: New duplicates are read once and proven as strictly as before
+        run: python3 tests/test_read_once.py
+
       - name: What the near-duplicate pass reports while it runs
         run: python3 tests/test_progress.py
 

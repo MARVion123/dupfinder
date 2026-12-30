@@ -89,8 +89,14 @@ def pause_keeps_work(base: str) -> None:
     for what, name, table in (
             ("partial hashes", "quick_hash", "hash_cache WHERE quick IS NOT NULL"),
             ("full hashes", "full_md5", "hash_cache WHERE md5 IS NOT NULL"),
+            ("both at once", "hash_and_compare", "verify_cache"),
             ("byte comparisons", "files_identical", "verify_cache")):
-        db, engine = engine_for(base, "pause-" + name)
+        db, engine = engine_for(base, "pause-" + name,
+                                verify_bytes=name != "full_md5")
+        if name == "files_identical":
+            # Left to do on its own when the hashes are known already.
+            engine.start(tree, {"verify_bytes": False})
+            finish(engine)
         after = After(hashing, name, 10, engine.pause)
         try:
             engine.start(tree)
@@ -103,14 +109,15 @@ def pause_keeps_work(base: str) -> None:
               "%s, %d of %d" % (state, kept, after.calls))
         engine.resume()
         state = finish(engine)["state"]
-        groups = count(db, "SELECT COUNT(*) FROM groups WHERE verified=1")
+        groups = count(db, "SELECT COUNT(*) FROM groups WHERE scan_id="
+                           "(SELECT MAX(id) FROM scans)")
         check("%s: and the resumed scan finds all pairs" % what,
               state == "done" and groups == 20, "%s, %d" % (state, groups))
 
 
 def saved_while_running(base: str) -> None:
     print("\na power cut finds the results on disk, not in memory")
-    db, engine = engine_for(base, "running")
+    db, engine = engine_for(base, "running", verify_bytes=False)
     seen = []
     real = scanner.SAVE_SECONDS
     scanner.SAVE_SECONDS = 0
