@@ -41,7 +41,7 @@ class Copies:
         os.makedirs(self.tree)
         self.data = os.urandom(SIZE)
         for i in range(count):
-            with open(self.path(i), "wb") as fh:
+            with open(os.path.join(self.tree, "%d.bin" % i), "wb") as fh:
                 fh.write(self.data)
         config = Config(os.path.join(base, name, "data"))
         config.update({"roots_allowlist": [base], "near_duplicates": False})
@@ -49,10 +49,11 @@ class Copies:
         self.engine = ScanEngine(self.db, config)
         self.runner = ActionRunner(self.db, config)
         self.scan()
-        self.ids = [r["id"] for r in self.db.query("SELECT id FROM files ORDER BY name")]
-
-    def path(self, i: int) -> str:
-        return os.path.join(self.tree, "%d.bin" % i)
+        # In the order the scan met them, which is up to the file system: the
+        # first is the one the others have been compared with.
+        rows = self.db.query("SELECT id, path FROM files ORDER BY id")
+        self.ids = [r["id"] for r in rows]
+        self.paths = [r["path"] for r in rows]
 
     def scan(self) -> int:
         self.engine.start(self.tree)
@@ -105,14 +106,14 @@ def main() -> int:
               not result["deleted"] and len(lib.inodes()) == 3, str(result))
 
         lib = Copies(base, "edited", 3)
-        with open(lib.path(1), "r+b") as fh:
+        with open(lib.paths[1], "r+b") as fh:
             fh.seek(SIZE // 2)
             fh.write(b"edited since the scan")
-        os.utime(lib.path(1), (1, 1))
-        with open(lib.path(1), "rb") as fh:
+        os.utime(lib.paths[1], (1, 1))
+        with open(lib.paths[1], "rb") as fh:
             edited = fh.read()
         result = lib.link(0, 1)
-        with open(lib.path(1), "rb") as fh:
+        with open(lib.paths[1], "rb") as fh:
             after = fh.read()
         check("not a file edited since the scan",
               len(result["deleted"]) == 1 and len(result["skipped"]) == 1
