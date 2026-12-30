@@ -377,6 +377,20 @@ against `/new/x/y` is reported once as `/old` against `/new`. Pairs that land
 on the same ancestor are dropped — duplicates inside one tree are what the main
 grid already answers.
 
+**Folders with nearly the same name.** `Urlaub`, `!Urlaub` and `Urlaub TODO`
+are one name with something added. The same dialog lists such pairs when *Show*
+is set to names, whether or not they share a file, with how many files on each
+side have an identical copy on the other. Sub-folders are counted in. It is a
+listing: nothing is deleted or moved, and a click opens the shared files in the
+folder comparison.
+
+The additions are ignored at the start and the end of a name, whatever the
+case. A word has to stand on its own, so `Mastodo` stays `Mastodo`, while
+`Urlaub_TODO`, `Urlaub (todo)` and `UrlaubTODO` are all recognised. Which ones
+count is the setting `folder_name_extras`. Folders with exactly the same name
+in different places are not listed here, since every year has a `January`, and
+neither are folders without a file in the scan.
+
 A group can never be emptied: if you select every copy, the last one is kept
 and reported as skipped. Every move and delete is logged with source,
 destination and outcome.
@@ -665,6 +679,7 @@ The defaults that matter:
 | `fuzzy_max_bytes` | `4194304` | Bytes read per file for the fuzzy hash; `0` reads every file in full. CTPH is pure Python at ~2.5 MiB/s, so this single number decides whether a scan over films takes minutes or hours. Measured on ten films present twice in different containers: every pair is still found at 1 MiB, because a remux shares its payload from just past the header onward. Halve it to halve the time. Exact duplicates go through the full MD5 plus a byte-for-byte comparison and are unaffected. |
 | `fuzzy_skip_exts` | *empty* | Extensions that skip the fuzzy pass entirely. Worth filling in with your video extensions if you have thousands of films and do not care about finding the same one in two containers. |
 | `quick_rescan` | `false` | Reuse the file list of any folder whose mtime has not moved since the last completed scan of that root. **Only for libraries where files are added and removed but never edited in place** — a folder's mtime does not change when the contents of a file inside it change, so an edited file would keep its old hash. Toggled per scan in the scan dialog, or set as the default in Settings. |
+| `folder_name_extras` | `["!", "TODO"]` | Additions ignored when looking for folders with nearly the same name. Takes effect without a new scan. |
 | `delete_mode` | `quarantine` | `quarantine` \| `recycle` \| `permanent`. |
 | `protect_last_copy` | `true` | Refuse any selection that would empty a group. |
 | `dry_run` | `false` | Rehearsal mode. Every check runs and the log fills up, but no file is touched. Toggled from the action bar with *Simulate only*, and it sticks. |
@@ -802,6 +817,7 @@ The DSM package has its own test, which needs nothing but Python:
 python3 tests/test_spk.py             # builds the .spk and takes it apart again
 python3 tests/test_fuzzy_index.py     # the index finds what exhaustive comparison finds
 python3 tests/test_perceptual_compare.py # images and video: all compared, same answers
+python3 tests/test_folder_names.py    # "Urlaub" and "!Urlaub", and what they share
 python3 tests/test_helper.py          # helper machines: same answers, no dependency
 python3 tests/test_video_signature.py # frame hashing, no ffmpeg needed
 python3 tools/check_docs.py           # do the docs still describe this repository?
@@ -843,6 +859,7 @@ dupfinder/
   safety.py     path allowlist - every filesystem call goes through here
   hashing.py    quick hash, MD5, byte compare, CTPH fuzzy hash, image dHash
   nearest.py    all pairs of perceptual hashes within a given distance
+  foldernames.py  folders whose names differ only by an addition
   scanner.py    the six-pass engine, cancellation, grouping
   ai.py         Claude suggestions + local heuristic fallback
   actions.py    quarantine / recycle / delete / restore, all logged
