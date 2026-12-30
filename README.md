@@ -295,8 +295,10 @@ asked to narrow, and the extra rows look exactly like real answers.
 proposes which single copy to keep, which are safe to delete, which need a
 human look, and what a **merge across folders** would look like. It is told to
 be conservative: never propose deleting a whole group, always flag anything
-under a `backup`/`archive`/`snapshot` path, and mark sub-100% matches as
-*review* when the paths suggest deliberately different versions.
+under a `backup`/`archive`/`snapshot` path. Near-duplicates are only ever marked
+*review*, even at 100%, whatever the model answers: that score says two files look
+alike, not that they are the same. Only byte-identical copies are offered for
+deletion.
 
 When no API key is configured the same UI is filled by a local rule engine
 (path depth, folder quality, `copy`/`(1)`/`~` markers, age), so the app is fully

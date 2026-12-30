@@ -221,11 +221,19 @@ def heuristic_suggestions(db, scan_id: int, group_ids=None, prefer="oldest") -> 
                     "action": "keep",
                     "reason": keep_reason,
                 }
-            elif not exact and row["similarity"] < 100:
+            elif not exact:
+                # Never "delete", whatever the score says. 100 here means the
+                # perceptual hashes are equal, which any two films opening on
+                # black frames manage - and the largest file of the group
+                # carries 100 merely because the others were measured against
+                # it, so for that one the kept copy's score is the real one.
+                score = min(row["similarity"], keeper["similarity"])
                 verdicts[str(row["id"])] = {
                     "action": "review",
-                    "reason": "Only %.0f%% similar - confirm it is not a different version."
-                              % row["similarity"],
+                    "reason": ("Only %.0f%% similar - confirm it is not a "
+                               "different version." % score) if score < 100 else
+                              ("Looks the same, but the bytes differ - confirm "
+                               "it is the same content."),
                 }
             elif PROTECTED_DIRS.search(row["path"].lower()):
                 verdicts[str(row["id"])] = {
@@ -522,6 +530,10 @@ class AIEngine:
                 if fid is None:
                     continue
                 action = verdict.action
+                # The model is asked to be careful with these; this makes sure.
+                # Only byte-identical files may be offered for deletion.
+                if action == "delete" and group["kind"] != "exact":
+                    action = "review"
                 verdicts[str(fid)] = {"action": action, "reason": verdict.reason}
             # Safety net: the UI must never be told to delete an entire group.
             actions = [v["action"] for v in verdicts.values()]
