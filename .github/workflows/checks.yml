@@ -40,6 +40,9 @@ jobs:
       - name: One tree compared against another
         run: python3 tests/test_compare_trees.py
 
+      - name: Folders whose names differ only by an addition
+        run: python3 tests/test_folder_names.py
+
       - name: Pausing a scan and carrying it on
         run: python3 tests/test_pause_resume.py
 
