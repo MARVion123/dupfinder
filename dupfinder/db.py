@@ -10,6 +10,7 @@ import os
 import sqlite3
 import threading
 import time
+import unicodedata
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -76,7 +77,9 @@ CREATE TABLE IF NOT EXISTS groups (
     wasted_bytes INTEGER NOT NULL,
     max_size     INTEGER NOT NULL,
     folder_span  INTEGER DEFAULT 1,
-    label        TEXT
+    label        TEXT,
+    -- When a scan first reported this match, see first_found.
+    found_at     REAL
 );
 CREATE INDEX IF NOT EXISTS idx_groups_scan ON groups(scan_id, wasted_bytes DESC);
 
@@ -161,7 +164,24 @@ CREATE TABLE IF NOT EXISTS verify_cache (
 -- A deleted file is dropped from both sides. Without this, each one deleted
 -- read the whole table.
 CREATE INDEX IF NOT EXISTS idx_verify_b ON verify_cache(b_path);
+
+-- When each match was first found. Groups are built anew by every scan, so
+-- the date has to live outside of them, and outside of the scans as well:
+-- those are pruned, and a cancelled one holds only part of the matches.
+CREATE TABLE IF NOT EXISTS match_seen (
+    kind     TEXT NOT NULL,           -- exact|near
+    path     TEXT NOT NULL,
+    match_id INTEGER NOT NULL,        -- the group that was first to hold it
+    found_at REAL NOT NULL,
+    PRIMARY KEY (kind, path)
+) WITHOUT ROWID;
 """
+
+
+def sort_name(name) -> str:
+    """The key names are sorted by: "Äpfel" next to "apfel", not after "Zebra"."""
+    text = unicodedata.normalize("NFKD", name or "")
+    return "".join(c for c in text if not unicodedata.combining(c)).casefold()
 
 
 # A value the row already has is kept only while the file is still the one it
@@ -210,6 +230,8 @@ class Database:
                              % (table, column, decl))
                 conn.commit()
 
+        self._migrate_found_at(conn)
+
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version >= self.FUZZY_REGIME:
             return
@@ -220,6 +242,86 @@ class Database:
         conn.execute("PRAGMA user_version=%d" % self.FUZZY_REGIME)
         conn.commit()
 
+    def _migrate_found_at(self, conn) -> None:
+        """Date the groups of a database written before found_at existed.
+
+        The earliest scan still stored that holds a match is the best answer
+        there is; the match may be older than that. One transaction, so an
+        interrupted start leaves nothing half dated.
+        """
+        def missing():
+            return "found_at" not in {
+                row[1] for row in conn.execute("PRAGMA table_info(groups)")}
+
+        if not missing():
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if missing():           # another process may have been faster
+                conn.execute("ALTER TABLE groups ADD COLUMN found_at REAL")
+                for scan in conn.execute(
+                        "SELECT id, COALESCE(finished_at, started_at) AS at "
+                        "FROM scans ORDER BY id").fetchall():
+                    for group in conn.execute(
+                            "SELECT id, kind FROM groups WHERE scan_id=? "
+                            "ORDER BY id", (scan["id"],)).fetchall():
+                        conn.execute(
+                            "UPDATE groups SET found_at=? WHERE id=?",
+                            (self.first_found(conn, group["id"], group["kind"],
+                                              scan["at"]), group["id"]))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+    @staticmethod
+    def first_found(conn, group_id, kind, now) -> float:
+        """When the match in this group was first found; `now` if it is new.
+
+        It is the same match while at least two of its files are the same, so
+        a further copy does not make it new. Files are told apart by path.
+
+        A near-duplicate group holds one file per set of identical copies, and
+        which one may change from scan to scan. Its identical copies therefore
+        stand in for it - but count only once, or two copies of one file would
+        pass for a match with another.
+
+        Writes without committing, like the group it belongs to.
+        """
+        member_of = {row["path"]: row["file_id"] for row in conn.execute(
+            """SELECT m.file_id, f.path FROM group_members m
+               JOIN files f ON f.id=m.file_id WHERE m.group_id=?""",
+            (group_id,))}
+        if kind == "near":
+            for row in conn.execute(
+                    """SELECT m.file_id, f.path FROM group_members m
+                       JOIN group_members own ON own.file_id=m.file_id
+                       JOIN groups g ON g.id=own.group_id AND g.kind='exact'
+                       JOIN group_members twin ON twin.group_id=g.id
+                       JOIN files f ON f.id=twin.file_id
+                       WHERE m.group_id=?""", (group_id,)):
+                member_of.setdefault(row["path"], row["file_id"])
+
+        known, dates = {}, {}
+        paths = list(member_of)
+        for i in range(0, len(paths), 500):
+            chunk = paths[i:i + 500]
+            for row in conn.execute(
+                    "SELECT path, match_id, found_at FROM match_seen "
+                    "WHERE kind=? AND path IN (%s)" % ",".join("?" * len(chunk)),
+                    [kind] + chunk):
+                known.setdefault(row["match_id"], set()).add(member_of[row["path"]])
+                dates[row["match_id"]] = row["found_at"]
+        same = [(dates[m], m) for m, members in known.items() if len(members) > 1]
+        found_at, match_id = min(same) if same else (now, group_id)
+
+        conn.executemany(
+            """INSERT INTO match_seen(kind,path,match_id,found_at) VALUES(?,?,?,?)
+               ON CONFLICT(kind,path) DO UPDATE SET
+                 match_id=excluded.match_id, found_at=excluded.found_at""",
+            [(kind, path, match_id, found_at) for path in paths])
+        return found_at
+
     def connect(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
         if conn is None:
@@ -227,6 +329,7 @@ class Database:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=60000")
+            conn.create_function("sort_name", 1, sort_name, deterministic=True)
             self._local.conn = conn
         return conn
 
@@ -380,6 +483,10 @@ class Database:
                     "DELETE FROM verify_cache WHERE a_path IN (%s) OR b_path IN (%s)"
                     % (marks, marks), tuple(chunk) * 2)
             removed["cache"] = len(gone)
+            gone = [(r["path"],) for r in self.query(
+                        "SELECT DISTINCT path FROM match_seen")
+                    if not os.path.exists(r["path"])]
+            self.executemany("DELETE FROM match_seen WHERE path=?", gone)
         return removed
 
     def clear(self, keep_cache: bool = False) -> dict:
@@ -403,7 +510,7 @@ class Database:
         holds someone else's files.
         """
         tables = ["group_members", "groups", "suggestions", "files",
-                  "dir_cache", "actions", "scans"]
+                  "dir_cache", "actions", "scans", "match_seen"]
         if not keep_cache:
             tables += ["hash_cache", "verify_cache"]
 
