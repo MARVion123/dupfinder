@@ -266,6 +266,27 @@ async function run() {
       await page.evaluate(() =>
         document.querySelector('th[data-sort="largest"]').classList.contains("asc")));
 
+    // Every column but the checkbox sorts, in both directions.
+    for (const key of await page.$$eval("#grid th:not(.col-check)",
+      (ths) => ths.map((th) => th.dataset.sort || th.textContent))) {
+      const seen = [];
+      for (let click = 0; click < 2; click++) {
+        const [response] = await Promise.all([
+          page.waitForResponse((r) => r.url().includes(`sort=${key}&`)),
+          page.click(`#grid th[data-sort="${key}"]`),
+        ]);
+        seen.push(new URL(response.url()).searchParams.get("dir"));
+        await page.waitForTimeout(100);
+      }
+      step(`the ${key} column sorts both ways`,
+        new Set(seen).size === 2 && await page.evaluate((k) =>
+          document.querySelector(`#grid th[data-sort="${k}"]`)
+            .classList.contains("sorted"), key), seen.join(", "));
+    }
+    const found = await page.locator("tr.group-row td.found").allInnerTexts();
+    step("every row says when it was found",
+      found.length === groups && found.every((t) => /\d/.test(t)), found[0]);
+
     const otherSorted = await page.evaluate(() =>
       document.querySelectorAll("th.sorted").length);
     step("only one column is marked at a time", otherSorted === 1,

@@ -1933,6 +1933,8 @@ class ScanEngine:
                 "INSERT OR REPLACE INTO group_members(group_id,file_id,similarity) VALUES(?,?,?)",
                 [(gid, r["id"], float(sims.get(r["id"], similarity))) for r in rows],
             )
+            conn.execute("UPDATE groups SET found_at=? WHERE id=?",
+                         (self.db.first_found(conn, gid, kind, time.time()), gid))
         return gid
 
     @staticmethod

@@ -284,12 +284,18 @@ The near-duplicate pass that follows is the slow one, and there is no reason to
 stare at an empty table while it works. The UI refreshes every three seconds.
 
 **Sortable results.** Every column sorts (similarity, copies, file size,
-reclaimable bytes, folders spanned, suggestion confidence), with filters for
+reclaimable bytes, folders spanned, date found, suggestion confidence), with filters for
 type, minimum similarity, minimum file size, and a path search. The sorted
 column is coloured and underlined rather than only carrying a small arrow,
 because on a list of duplicate *pairs* the reclaimable space equals the file
 size — so sorting by one gives the identical order as the other, and without
 a visible mark the click reads as ignored.
+
+**Found** is when a scan first reported the match, and later scans keep that
+date - so sorted by it, the newest finds are on top. A match stays the same one
+while at least two of its files do, which means a further copy does not make it
+new, but renaming or moving the files does. For scans made before this column
+existed it shows the oldest one still stored that has the match.
 
 **How many rows a page holds** is a picker next to the pager: 25 to 1000,
 remembered per browser. A laptop and a 4K monitor want different answers, and
@@ -829,6 +835,7 @@ python3 tests/test_spk.py             # builds the .spk and takes it apart again
 python3 tests/test_fuzzy_index.py     # the index finds what exhaustive comparison finds
 python3 tests/test_perceptual_compare.py # images and video: all compared, same answers
 python3 tests/test_folder_names.py    # "Urlaub" and "!Urlaub", and what they share
+python3 tests/test_found_at.py        # when a match was found, and every column sorts
 python3 tests/test_helper.py          # helper machines: same answers, no dependency
 python3 tests/test_video_signature.py # frame hashing, no ffmpeg needed
 python3 tools/check_docs.py           # do the docs still describe this repository?

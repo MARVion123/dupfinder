@@ -25,15 +25,25 @@ from .scanner import ScanEngine, folder_kinship
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
+# What a row shows is worked out from the copies still present, so that is what
+# it is sorted by. The numbers stored with the group are those of the scan, and
+# after a deletion the order would contradict the column.
+_PRESENT = ("(SELECT %s FROM group_members gm JOIN files gf ON gf.id = gm.file_id "
+            "WHERE gm.group_id = g.id AND gf.status = 'present')")
+
 SORT_COLUMNS = {
     "similarity": "g.similarity",
-    "wasted": "g.wasted_bytes",
-    "size": "g.total_bytes",
-    "largest": "g.max_size",
-    "count": "g.file_count",
-    "folders": "g.folder_span",
-    "name": "g.label",
+    "wasted": _PRESENT % "SUM(gf.size) - MAX(gf.size)",
+    "size": _PRESENT % "SUM(gf.size)",
+    "largest": _PRESENT % "MAX(gf.size)",
+    "count": _PRESENT % "COUNT(*)",
+    "folders": _PRESENT % "COUNT(DISTINCT gf.parent)",
+    # The file a row is headed with: the first one _members returns.
+    "name": "sort_name((SELECT gf.name FROM group_members gm "
+            "JOIN files gf ON gf.id = gm.file_id WHERE gm.group_id = g.id "
+            "ORDER BY gf.size DESC, gf.path ASC LIMIT 1))",
     "id": "g.id",
+    "found": "g.found_at",
     "confidence": "s.confidence",
 }
 

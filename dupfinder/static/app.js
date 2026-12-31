@@ -363,6 +363,7 @@
         '<td class="num">' + fmtBytes(g.max_size) + "</td>" +
         '<td class="num"><strong>' + fmtBytes(g.wasted_bytes) + "</strong></td>" +
         '<td class="num">' + g.folder_span + "</td>" +
+        '<td class="found muted">' + esc(fmtDate(g.found_at)) + "</td>" +
         '<td><div class="sugg">' + (g.sugg_summary
             ? '<span class="who">' + esc(g.sugg_source) +
               (g.sugg_confidence != null ? " · " + g.sugg_confidence + "%" : "") + "</span><br>" +
@@ -445,7 +446,7 @@
         "</tr>";
     }).join("");
 
-    tr.innerHTML = '<td colspan="8"><div class="detail-inner">' +
+    tr.innerHTML = '<td colspan="9"><div class="detail-inner">' +
       (g.merge_plan ? '<div class="merge"><strong>Merge plan:</strong> ' + esc(g.merge_plan) + "</div>" : "") +
       '<table class="files">' + rows + "</table>" +
       '<div class="detail-actions">' +
