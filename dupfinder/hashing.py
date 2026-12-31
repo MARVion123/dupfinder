@@ -199,10 +199,145 @@ def _sum_hash(h: int, b: int) -> int:
     return (((h * HASH_PRIME) & MASK32) ^ b) & MASK32
 
 
+# The two halves of the byte hash, done on whole blocks instead of byte by byte.
+#
+# A Python loop costs a fraction of a microsecond per byte however little it
+# does. An operation on a big integer runs through megabytes in one C loop. So
+# the block becomes one integer, and both questions become arithmetic on it:
+# where does the rolling hash trigger, and what does the sum hash of the bytes
+# in between come to. nearest.py plays the same trick on perceptual hashes.
+#
+# Both give exactly what _digest_bytewise gives; tests/test_fast_hash.py
+# compares them. Signatures already in the cache stay valid.
+
+# Bytes turned into one integer at a time. Eight bytes each, so this stays
+# within the processor's cache.
+_LANES = 8192
+
+# Below this block size a trigger cannot be told from the low byte alone. Only
+# files under 48 KiB start there.
+_LANES_FROM = MIN_BLOCKSIZE * 256
+
+
+def _triggers(data: bytes, before: bytes, blocksize: int):
+    """Yield (position, rolling hash) wherever the hash triggers in `data`.
+
+    `before` are the six bytes ahead of it. Every byte gets a lane of 64 bits,
+    and shifting the whole integer by one lane lines each byte up with the one
+    before it. The hash looks at seven bytes: their sum, their sum weighted 7
+    down to 1, and their exclusive-or shifted by 5 bits per position.
+    """
+    low = blocksize - 1
+    for start in range(0, len(data), _LANES):
+        block = before + data[start:start + _LANES]
+        before = block[-6:]
+        lanes = bytearray(8 * len(block))
+        lanes[::8] = block
+        value = int.from_bytes(lanes, "little")
+        total, mixed = value * 8, value
+        for back in range(1, ROLL_WINDOW):
+            older = value << (64 * back)
+            total += older * (8 - back)
+            mixed ^= older << (5 * back)
+        rolled = (total + mixed).to_bytes(8 * len(block) + 64, "little")
+        # The block size is 3 * 2^k with k >= 8, so the hash can only trigger
+        # where its low byte is 255. That leaves one position in 256 to look at.
+        lowest = rolled[48:8 * len(block):8]
+        at = lowest.find(255)
+        while at >= 0:
+            lane = 8 * (at + 6)
+            r = int.from_bytes(rolled[lane:lane + 4], "little")
+            if r % blocksize == low:
+                yield start + at, r
+            at = lowest.find(255, at + 1)
+
+
+# _BIT[k] maps a byte to the digit "0" or "1" that is its bit k.
+_BIT = [bytes(48 + ((b >> k) & 1) for b in range(256)) for k in range(6)]
+
+
+def _sum_hash_low(h: int, data: bytes) -> int:
+    """The low six bits of _sum_hash after all of `data`.
+
+    Six are all a signature ever shows of it, and they depend on nothing above
+    them: h * prime is h * 19 there, or h + 18h. Bit k of 18h and every carry
+    into bit k come from lower bits of h. So with those known for all positions
+    at once, bit k is a running exclusive-or, and that takes log2(n) shifts.
+    """
+    count = len(data)
+    if count < 256:
+        for b in data:
+            h = (h * 19 ^ b) & 63
+        return h
+    full = (1 << count) - 1
+    backwards = data[::-1]              # so that byte 0 ends up in bit 0
+    ahead = []                          # bit k of h ahead of every byte
+    carry18 = carry = out = 0
+    for k in range(6):
+        two = ahead[k - 1] if k >= 1 else 0
+        sixteen = ahead[k - 4] if k >= 4 else 0
+        eighteen = two ^ sixteen ^ carry18
+        carry18 = (two & sixteen) | (carry18 & (two ^ sixteen))
+        after = eighteen ^ carry ^ int(backwards.translate(_BIT[k]), 2)
+        shift = 1
+        while shift < count:
+            after ^= after << shift
+            shift *= 2
+        after &= full
+        first = (h >> k) & 1
+        if first:
+            after ^= full
+        plane = (after << 1) & full | first
+        carry = (plane & eighteen) | (carry & (plane ^ eighteen))
+        ahead.append(plane)
+        out |= (after >> (count - 1)) << k
+    return out
+
+
 def _digest_stream(fh, blocksize: int, cancel=None, limit: int = 0, offset: int = 0):
     """One pass over the file at a given block size -> (sig1, sig2).
 
     `limit` > 0 stops after that many bytes, starting at `offset`.
+    """
+    if blocksize < _LANES_FROM:
+        return _digest_bytewise(fh, blocksize, cancel, limit, offset)
+    sig1: list[str] = []
+    sig2: list[str] = []
+    cap1 = SPAMSUM_LENGTH - 1
+    cap2 = SPAMSUM_LENGTH // 2 - 1
+    bs2 = blocksize * 2
+    init = HASH_INIT & 63
+    h1 = h2 = init
+    before = bytes(ROLL_WINDOW)
+    remaining = limit if limit > 0 else -1
+    fh.seek(offset)
+    while remaining != 0:
+        _check(cancel)
+        block = fh.read(CHUNK if remaining < 0 else min(CHUNK, remaining))
+        if not block:
+            break
+        if remaining > 0:
+            remaining -= len(block)
+        from1 = from2 = 0               # what the two hashes have not seen yet
+        for at, r in _triggers(block, before[1:], blocksize):
+            if len(sig1) < cap1:
+                sig1.append(B64[_sum_hash_low(h1, block[from1:at + 1])])
+                h1, from1 = init, at + 1
+            if r % bs2 == bs2 - 1 and len(sig2) < cap2:
+                sig2.append(B64[_sum_hash_low(h2, block[from2:at + 1])])
+                h2, from2 = init, at + 1
+        h1 = _sum_hash_low(h1, block[from1:])
+        h2 = _sum_hash_low(h2, block[from2:])
+        before = (before + block[-ROLL_WINDOW:])[-ROLL_WINDOW:]
+    if any(before):                     # the rolling hash is not zero
+        sig1.append(B64[h1])
+        sig2.append(B64[h2])
+    return "".join(sig1), "".join(sig2)
+
+
+def _digest_bytewise(fh, blocksize: int, cancel=None, limit: int = 0, offset: int = 0):
+    """The same, one byte after the other: the definition of the signature, and
+    what small files are hashed with.
 
     The roller and both sum hashes are inlined here on purpose, at the cost of
     readability: this loop body runs once per byte of every candidate file, and
@@ -402,22 +537,24 @@ def _has_common_substring(a: str, b: str, n: int = 7) -> bool:
 
 
 def _edit_distance(a: str, b: str) -> int:
-    """Weighted Levenshtein: insert/delete = 1, substitute = 2 (ssdeep weights)."""
+    """Weighted Levenshtein: insert/delete = 1, substitute = 2 (ssdeep weights).
+
+    With these weights a substitution is a deletion and an insertion, so the
+    distance is what both strings have beyond their longest common subsequence.
+    That can be counted a whole row at a time, with one bit per character of
+    `a` (Hyyrö 2004): a bit is cleared where the subsequence grows.
+    """
     la, lb = len(a), len(b)
-    if la == 0:
-        return lb
-    if lb == 0:
-        return la
-    prev = list(range(0, lb + 1))
-    cur = [0] * (lb + 1)
-    for i in range(1, la + 1):
-        cur[0] = i
-        ca = a[i - 1]
-        for j in range(1, lb + 1):
-            cost = 0 if ca == b[j - 1] else 2
-            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
-        prev, cur = cur, prev
-    return prev[lb]
+    where: dict[str, int] = {}
+    for i, ch in enumerate(a):
+        where[ch] = where.get(ch, 0) | 1 << i
+    full = (1 << la) - 1
+    row = full
+    for ch in b:
+        match = row & where.get(ch, 0)
+        row = (row + match | row - match) & full
+    common = la - bin(row).count("1")
+    return la + lb - 2 * common
 
 
 def _score(sig_a: str, sig_b: str, blocksize: int) -> int:
@@ -916,6 +1053,11 @@ def image_dhash(path: str) -> str | None:
         return None
     try:
         with _PIL_IMAGE.open(path) as im:  # type: ignore[union-attr]
+            # A JPEG can be decoded at an eighth of its size, in a fraction of
+            # the time and memory. Sixteen times the 9x8 below is kept, so the
+            # hash moves by a bit at most: it still fits the ones in the cache.
+            # For other formats, and for small pictures, this does nothing.
+            im.draft("L", (9 * 16, 8 * 16))
             im = im.convert("L").resize((9, 8))
             px = list(im.getdata())
     except Exception:
@@ -1004,8 +1146,10 @@ def image_thumbnail(path: str, size: int = 360) -> bytes | None:
             # Honour the EXIF orientation flag. Without this, phone photos are
             # shown rotated here and upright in every other viewer, which reads
             # as "these two files differ" when they do not.
-            im = _PIL_OPS.exif_transpose(im)  # type: ignore[union-attr]
+            # Scaled first, which lets a JPEG be decoded at a smaller size. The
+            # box is square, so turning it afterwards changes nothing.
             im.thumbnail((size, size))
+            im = _PIL_OPS.exif_transpose(im)  # type: ignore[union-attr]
             if im.mode not in ("RGB", "L"):
                 im = im.convert("RGB")
             buf = io.BytesIO()

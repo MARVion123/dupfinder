@@ -64,6 +64,11 @@ file. Against a real 1.77-million-file library:
 | 10 MB | 72,118 | 40 hours |
 | 100 MB | 22,454 | **12.6 hours** |
 
+These times are from before the loop was replaced by arithmetic on whole blocks:
+the same signatures, four to five times faster on a 2 MiB window in tests on a
+PC-class processor, not yet measured on a NAS. `tests/test_fast_hash.py` compares the two.
+Files under 48 KB still go byte by byte.
+
 Photos are unaffected — they go through the perceptual hash, not this one — and
 so are exact duplicates, which is where most reclaimable space is anyway. It is
 off by default rather than guessed at: a small library loses nothing by hashing
