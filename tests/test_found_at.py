@@ -168,8 +168,29 @@ def test_migration(base):
     group(db, 2, "exact", "/c", "/d")
     db.connect().close()
     raw = sqlite3.connect(path)
-    raw.execute("ALTER TABLE groups DROP COLUMN found_at")
-    raw.execute("DROP TABLE match_seen")
+    # The table as build 0036 created it. Not DROP COLUMN: older SQLite versions
+    # fail on the comment above the column.
+    old = ("id,scan_id,kind,signature,similarity,verified,file_count,"
+           "total_bytes,wasted_bytes,max_size,folder_span,label")
+    raw.executescript("""
+        ALTER TABLE groups RENAME TO newer;
+        CREATE TABLE groups (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            scan_id      INTEGER NOT NULL,
+            kind         TEXT NOT NULL,           -- exact|near
+            signature    TEXT,
+            similarity   REAL NOT NULL,
+            verified     INTEGER DEFAULT 0,
+            file_count   INTEGER NOT NULL,
+            total_bytes  INTEGER NOT NULL,
+            wasted_bytes INTEGER NOT NULL,
+            max_size     INTEGER NOT NULL,
+            folder_span  INTEGER DEFAULT 1,
+            label        TEXT
+        );
+        INSERT INTO groups(%s) SELECT %s FROM newer;
+        DROP TABLE newer;
+        DROP TABLE match_seen;""" % (old, old))
     raw.commit()
     raw.close()
     for start in ("first", "second"):
