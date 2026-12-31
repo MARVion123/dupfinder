@@ -215,8 +215,9 @@ took.
 Hashes reach the disk as they are computed, in batches of 400 or every fifteen
 seconds, whichever comes first, and the database runs in WAL mode. A pause or
 a cancel writes out the batch in progress on the way down; a power cut costs
-the last seconds, and in the near-duplicate pass the 256 files that are in the
-workers' hands. Up to build 0034 only the near-duplicate pass did that: a pause
+the last seconds, and in the near-duplicate pass the few files that are in the
+workers' hands. Up to build 0035 that was a batch of 256, and a pause waited for
+all of them — on films, more than ten minutes. Up to build 0034 only the near-duplicate pass did that: a pause
 during full hashing threw away up to 399 finished files, which for films is
 hours of reading. `tests/test_saved_work.py` pauses every pass and counts.
 
@@ -347,7 +348,9 @@ the file's role, age only about the clock.
 
 For an **exact** duplicate the content date cannot separate the copies at all:
 identical bytes carry identical embedded dates. There the decision falls back
-to mtime, path and filename. The content date earns its keep on re-saved
+to mtime, path and filename. (Up to build 0035 the embedded date of whichever
+copy was indexed first was set against the timestamps of the others, so that
+copy usually won.) The content date earns its keep on re-saved
 copies, which is also where the perceptual hash finds the pair.
 
 **Deletion is opt-in and reversible.** Tick individual files, or use
@@ -692,7 +695,10 @@ The defaults that matter:
 The service has no user accounts — it is a single-admin tool. Before exposing
 it beyond your LAN:
 
-1. Set `auth_token` (or `--token`); every API call then needs it.
+1. Set `auth_token` (or `--token`); every API call then needs it. Without one,
+   commands are accepted only with `Content-Type: application/json`, which keeps
+   a web page you happen to visit from sending them through your browser. Anyone
+   on the network can still send them directly.
 2. Put it behind the DSM reverse proxy with HTTPS.
 3. Keep `roots_allowlist` as narrow as the job needs.
 

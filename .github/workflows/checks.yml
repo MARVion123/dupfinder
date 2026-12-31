@@ -46,6 +46,12 @@ jobs:
       - name: Linking instead of deleting, with more than two copies
         run: python3 tests/test_link_files.py
 
+      - name: Deleting only what the scan saw, and never the last copy
+        run: python3 tests/test_delete_safety.py
+
+      - name: Commands from a foreign web page are refused
+        run: python3 tests/test_foreign_page.py
+
       - name: Pausing a scan and carrying it on
         run: python3 tests/test_pause_resume.py
 
