@@ -784,6 +784,9 @@
           The exact search is compiled C and reads at disk speed. The similarity
           search is a Python loop over individual bytes, and a NAS is slow at
           exactly that. Every number below follows from those four.
+          They were measured before the loop was replaced by arithmetic on whole
+          blocks, which gives the same result four to five times faster in tests
+          on a PC-class processor. A NAS has not been measured again yet.
         </p>
 
         <div class="grid two" style="margin-top:28px">

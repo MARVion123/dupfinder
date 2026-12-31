@@ -40,6 +40,10 @@ BATCH = 400
 # small enough that progress keeps moving and a cancel is noticed promptly.
 FUZZY_CHUNK = 256
 
+# How many byte-hashed files one perceptual hash is worth when deciding whether
+# worker processes pay off. 32 pictures are enough to start them.
+PERCEPTUAL_WEIGHT = 8
+
 # Finished hashes are written out at least this often. Counting files alone is
 # not enough: 400 films are hours of reading, and a power cut or a stopped
 # service gets no chance to save what is still in memory.
@@ -1554,9 +1558,13 @@ class ScanEngine:
             self.db.cache_put_many(cached_rows)
             cached_rows.clear()
 
-        # The CTPH loop is pure Python, so it holds the GIL and threads buy
+        # Byte hashing is Python code, so it holds the GIL and threads buy
         # nothing here - this is the one pass that needs separate processes.
-        pool = self._open_pool(sum(1 for _r, _i, w in candidates if w))
+        # Pictures and films count for more: decoding one takes far longer than
+        # starting a worker. They used not to count at all, and a photo library
+        # was read on one core.
+        pool = self._open_pool(sum(PERCEPTUAL_WEIGHT if image else 1
+                                   for _r, image, _w in candidates))
         try:
             for chunk in _chunks(candidates, FUZZY_CHUNK):
                 self._abort_if_cancelled()

@@ -129,7 +129,8 @@ DEFAULTS = {
     # than twice as many bytes read from the front did. The fuzzy pass runs at
     # roughly 2.7 MiB/s against MD5's 379 - a factor of 140 - so this number,
     # more than any other setting, decides whether a scan over a film library
-    # finishes.
+    # finishes. (Four to five times faster since hashing._triggers; the order
+    # of magnitude of the gap remains.)
     "fuzzy_max_bytes": 2097152,
     # An escape hatch, empty by default. Extensions listed here skip the fuzzy
     # pass entirely - worth setting to the video extensions if you have

@@ -158,6 +158,9 @@ CREATE TABLE IF NOT EXISTS verify_cache (
     seen_at REAL NOT NULL,
     PRIMARY KEY (a_path, b_path)
 );
+-- A deleted file is dropped from both sides. Without this, each one deleted
+-- read the whole table.
+CREATE INDEX IF NOT EXISTS idx_verify_b ON verify_cache(b_path);
 """
 
 
