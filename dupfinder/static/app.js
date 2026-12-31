@@ -1142,7 +1142,9 @@
         // A simulated entry has a destination recorded but nothing ever moved
         // there, so it must never offer a Restore button.
         var simulated = String(a.action).indexOf("simulate:") === 0;
-        var restorable = a.ok && a.dst_path && a.action !== "restore" && !simulated;
+        // Only these two put a file aside. A link records its twin there.
+        var restorable = a.ok && a.dst_path &&
+          (a.action === "quarantine" || a.action === "recycle");
         if (simulated) tr.className = "simulated";
         tr.innerHTML =
           "<td>" + esc(fmtDate(a.created_at)) + "</td>" +
