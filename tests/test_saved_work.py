@@ -115,6 +115,40 @@ def pause_keeps_work(base: str) -> None:
               state == "done" and groups == 20, "%s, %d" % (state, groups))
 
 
+def pause_near_duplicates(base: str) -> None:
+    print("\nthe near-duplicate pass does not finish a whole batch first")
+    tree = os.path.join(base, "slow")
+    for i in range(300):
+        write(os.path.join(tree, "%03d.bin" % i), os.urandom(5000 + i))
+
+    def slow(_job):
+        time.sleep(0.05)
+        return "3:signature:sig", None, None
+
+    real, real_cpus = scanner._fuzzy_job, scanner._cpu_count
+    scanner._fuzzy_job = slow
+    try:
+        for cpus, how in ((1, "on one core"), (3, "with workers")):
+            scanner._cpu_count = lambda: cpus
+            db, engine = engine_for(base, "slow-%d" % cpus, near_duplicates=True)
+            engine.start(tree)
+            while engine.status()["phase"] != "fuzzy" or engine.status()["done"] < 5:
+                time.sleep(0.01)
+            engine.pause()
+            asked = time.time()
+            state = finish(engine)
+            took = time.time() - asked
+            kept = count(db, "SELECT COUNT(*) FROM hash_cache WHERE fuzzy IS NOT NULL")
+            # A whole batch would be 13 seconds on one core, 6 on two.
+            check("%s: stops at once" % how,
+                  state["state"] == "paused" and took < 2 and kept < 100,
+                  "%s after %.1f s, %d files" % (state["state"], took, kept))
+            check("%s: and every counted file is saved" % how,
+                  kept == state["done"], "%d of %d" % (kept, state["done"]))
+    finally:
+        scanner._fuzzy_job, scanner._cpu_count = real, real_cpus
+
+
 def saved_while_running(base: str) -> None:
     print("\na power cut finds the results on disk, not in memory")
     db, engine = engine_for(base, "running", verify_bytes=False)
@@ -207,6 +241,7 @@ def main() -> int:
     base = os.path.realpath(tempfile.mkdtemp(prefix="saved-"))
     try:
         pause_keeps_work(base)
+        pause_near_duplicates(base)
         saved_while_running(base)
         small_helper_batch(base)
         edited_file(base)

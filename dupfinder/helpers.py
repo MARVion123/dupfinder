@@ -73,15 +73,18 @@ class HelperPool:
                 ids.append(job_id)
         return ids
 
-    def collect(self, job_ids, deadline: float) -> dict[str, str | None]:
+    def collect(self, job_ids, deadline: float, cancel=None) -> dict[str, str | None]:
         """Wait for offered jobs until `deadline`, then give up on the rest.
+
+        Setting the event `cancel` ends the wait early.
 
         Returns only what came back. Whatever is missing from the result is the
         caller's to compute - that is the point.
         """
         wanted = set(job_ids)
         got: dict[str, str | None] = {}
-        while wanted and time.time() < deadline:
+        while (wanted and time.time() < deadline
+               and not (cancel is not None and cancel.is_set())):
             with self._lock:
                 for job_id in list(wanted):
                     if job_id in self._done:

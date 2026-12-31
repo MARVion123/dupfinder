@@ -799,6 +799,20 @@ def make_handler(app: App):
                 return True
             return (query.get("token") or [""])[0] == token
 
+        def _refuse_foreign_page(self):
+            """Without a token, take commands only as declared JSON.
+
+            Any web page open in a browser on this network can send a form or
+            plain text to this port. It cannot send application/json: the
+            browser asks this server for permission first, and gets none. The
+            Origin header would say the same, but a reverse proxy may change
+            the Host it has to be compared with.
+            """
+            ctype = self.headers.get("Content-Type", "").split(";")[0]
+            if not token and ctype.strip().lower() != "application/json":
+                self.close_connection = True        # the body stays unread
+                raise ApiError("Send this with Content-Type: application/json", 415)
+
         def _read_body(self):
             length = int(self.headers.get("Content-Length") or 0)
             if not length:
@@ -830,6 +844,8 @@ def make_handler(app: App):
                     return self._serve_static(path, query)
                 if not self._authorised(query):
                     return self._send(401, {"error": "Authentication required"})
+                if method == "POST":
+                    self._refuse_foreign_page()
                 body = self._read_body() if method == "POST" else None
                 result = app.handle(method, path, query, body)
                 if isinstance(result, Raw):

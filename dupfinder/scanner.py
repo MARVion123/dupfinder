@@ -59,6 +59,11 @@ def _chunks(seq, size):
         yield seq[i:i + size]
 
 
+def _fuzzy_jobs(jobs):
+    """Several candidates in one trip to a worker."""
+    return [_fuzzy_job(job) for job in jobs]
+
+
 def _fuzzy_job(job):
     """Hash one candidate. Runs in a worker process.
 
@@ -71,7 +76,7 @@ def _fuzzy_job(job):
     Plain tuples in and out, on purpose: this crosses a process boundary, so
     there is no database handle, no cancel event and no scanner state in here -
     none of that would pickle, and sharing it would be wrong even if it did.
-    Cancellation is handled by the parent between chunks.
+    Cancellation is handled by the parent, which stops handing out jobs.
     """
     path, size, max_bytes, need_fz, need_dh = job
     fz = dh = taken = None
@@ -582,6 +587,8 @@ class ScanEngine:
         Whatever a helper does not return in time is computed locally before
         this returns, so the caller cannot tell the difference except in how
         long it took. That is the entire contract - see dupfinder.helpers.
+
+        `progress` is called with (index, result) once per job, when it is done.
         """
         if not jobs:
             return []
@@ -604,7 +611,8 @@ class ScanEngine:
                     {"path": jobs[i][0], "size": jobs[i][1], "max_bytes": jobs[i][2]}
                     for i in offerable])
                 by_id = dict(zip(ids, offerable))
-                got = helpers.collect(ids, time.time() + helpers.timeout)
+                got = helpers.collect(ids, time.time() + helpers.timeout,
+                                      self._cancel)
                 returned = {by_id[job_id]: sig for job_id, sig in got.items()}
                 checked = self._check_helper(pool, jobs, returned)
                 for index, value in checked.items():
@@ -613,12 +621,14 @@ class ScanEngine:
                     # Counting only what we hashed ourselves would make the
                     # bar crawl exactly when a helper is doing the most.
                     if progress:
-                        progress(jobs[index][0])
+                        progress(index, value)
                 mine = [i for i in mine if results[i] is None]
 
         if mine:
             batch = [jobs[i] for i in mine]
-            computed = self._run_locally(pool, batch, progress)
+            computed = self._run_locally(
+                pool, batch,
+                progress and (lambda at, value: progress(mine[at], value)))
             for index, value in zip(mine, computed):
                 results[index] = value
         return results
@@ -692,34 +702,72 @@ class ScanEngine:
     def _run_locally(self, pool, jobs, progress=None):
         """Hash a batch here, in the pool when there is one.
 
-        `progress` is called with each path as its result arrives. Without it
-        this pass goes silent for a whole batch: `pool.map` is drained into a
-        list, so 256 files finish as one event. On images that is seconds and
-        nobody notices. On video each file is an ffprobe plus three ffmpeg
-        seeks, and the screen sat on one filename, with a motionless bar, for
-        half an hour - which reads as a hung scan rather than a working one.
+        `progress` is called with (index, result) as each one arrives. Without
+        it this pass goes silent for a whole batch of 256 files. On images that
+        is seconds and nobody notices. On video each file is an ffprobe plus
+        three ffmpeg seeks, and the screen sat on one filename, with a
+        motionless bar, for half an hour - which reads as a hung scan rather
+        than a working one.
+
+        A pause or cancel ends it by raising Cancelled. What was finished until
+        then has been handed to `progress`.
         """
-        if pool is None:
-            out = []
-            for job in jobs:
-                out.append(_fuzzy_job(job))
-                if progress:
-                    progress(job[0])
-            return out
+        out = [None] * len(jobs)
+
+        def finished(index, result):
+            out[index] = result
+            if progress:
+                progress(index, result)
+
+        if pool is not None:
+            try:
+                self._run_in_pool(pool, jobs, finished)
+            except Cancelled:
+                raise
+            except Exception as exc:                    # noqa: BLE001
+                # A broken pool must not lose the scan. Finish this batch here
+                # and let the caller carry on; the pool is shut down by the
+                # finally.
+                self._log_note("workers failed (%s); continuing on one core" % exc)
+        for index, job in enumerate(jobs):
+            if out[index] is None:
+                self._abort_if_cancelled()
+                finished(index, _fuzzy_job(job))
+        return out
+
+    def _run_in_pool(self, pool, jobs, finished):
+        """Spread jobs over the workers, a few at a time.
+
+        Handing out only what keeps the workers busy is what lets a pause take
+        effect: nothing has to be waited for but the files being read.
+        """
+        from concurrent.futures import FIRST_COMPLETED, wait
+
+        # Four per trip, because a small file is hashed faster than it is
+        # dispatched. A perceptual hash is slow enough to travel alone.
+        trips, light = [], []
+        for index, job in enumerate(jobs):
+            if job[4]:
+                trips.append([index])
+            else:
+                light.append(index)
+        trips.extend(_chunks(light, 4))
+        trips.reverse()
+
+        ahead = 2 * getattr(pool, "_max_workers", 4)
+        running = {}
         try:
-            # map() yields in order as results arrive, so draining it by hand
-            # costs nothing and turns one event into one per file.
-            out = []
-            for job, result in zip(jobs, pool.map(_fuzzy_job, jobs, chunksize=4)):
-                out.append(result)
-                if progress:
-                    progress(job[0])
-            return out
-        except Exception as exc:                        # noqa: BLE001
-            # A broken pool must not lose the scan. Finish this batch here and
-            # let the caller carry on; the pool is shut down by the finally.
-            self._log_note("workers failed (%s); continuing on one core" % exc)
-            return [_fuzzy_job(job) for job in jobs]
+            while trips or running:
+                self._abort_if_cancelled()
+                while trips and len(running) < ahead:
+                    trip = trips.pop()
+                    running[pool.submit(_fuzzy_jobs, [jobs[i] for i in trip])] = trip
+                for future in wait(running, 0.5, FIRST_COMPLETED).done:
+                    for index, result in zip(running.pop(future), future.result()):
+                        finished(index, result)
+        finally:
+            for future in running:
+                future.cancel()
 
     def _log_note(self, message):
         with self._lock:
@@ -1475,6 +1523,37 @@ class ScanEngine:
         updates = []
         cached_rows = []
         saved = time.time()
+
+        def keep(row, fz, dh, fresh_fz, fresh_dh, tk):
+            if fresh_fz or fresh_dh or tk:
+                cached_rows.append((row["path"], row["size"], row["mtime"],
+                                    None, None, fresh_fz, fresh_dh, tk))
+            if fz or dh or tk:
+                updates.append((fz, dh, tk, row["id"]))
+            # No path: nothing downstream reads it, and it is the largest
+            # field. One of these exists per candidate for the whole pass - at
+            # 300,000 candidates the difference is hundreds of megabytes on a
+            # box that has a few gigabytes in total. `ext` is interned because
+            # a library has a handful of distinct extensions and no reason to
+            # hold 300,000 copies of ".mp4".
+            info[row["id"]] = {
+                "name": row["name"], "ext": sys.intern(row["ext"] or ""),
+                "size": row["size"], "fuzzy": fz, "dhash": dh,
+            }
+            if len(updates) >= BATCH or time.time() - saved >= SAVE_SECONDS:
+                save()
+
+        def save():
+            nonlocal saved
+            saved = time.time()
+            if updates:
+                self.db.executemany(
+                    "UPDATE files SET fuzzy=?, dhash=?, "
+                    "taken_at=COALESCE(?, taken_at) WHERE id=?", updates)
+                updates.clear()
+            self.db.cache_put_many(cached_rows)
+            cached_rows.clear()
+
         # The CTPH loop is pure Python, so it holds the GIL and threads buy
         # nothing here - this is the one pass that needs separate processes.
         pool = self._open_pool(sum(1 for _r, _i, w in candidates if w))
@@ -1512,49 +1591,24 @@ class ScanEngine:
                 # instead of once at the end of it.
                 if done_now:
                     self._bump("done", len(done_now))
+                for item in done_now:
+                    keep(*item)
 
-                def arrived(path):
-                    self._set(current=path)
+                def arrived(index, result):
+                    # Kept right away: a batch of films is half an hour, and
+                    # neither a pause nor a power cut should cost that much.
+                    row, fz, dh, _need_fz, _need_dh = todo[index]
+                    fresh_fz, fresh_dh, fresh_tk = result
+                    self._set(current=row["path"])
                     self._bump("done")
+                    keep(row, fresh_fz or fz, fresh_dh or dh,
+                         fresh_fz, fresh_dh, fresh_tk)
 
-                results = self._run_jobs(
+                self._run_jobs(
                     pool,
                     [(row["path"], row["size"], max_bytes, need_fz, need_dh)
                      for row, _fz, _dh, need_fz, need_dh in todo],
                     arrived)
-
-                computed = []
-                for (row, fz, dh, _nf, _nd), (fresh_fz, fresh_dh, fresh_tk) in zip(
-                        todo, results):
-                    computed.append((row, fresh_fz if fresh_fz else fz,
-                                     fresh_dh if fresh_dh else dh,
-                                     fresh_fz, fresh_dh, fresh_tk))
-
-                for row, fz, dh, fresh_fz, fresh_dh, tk in done_now + computed:
-                    if fresh_fz or fresh_dh or tk:
-                        cached_rows.append((row["path"], row["size"], row["mtime"],
-                                            None, None, fresh_fz, fresh_dh, tk))
-                    if fz or dh or tk:
-                        updates.append((fz, dh, tk, row["id"]))
-                    # No path: nothing downstream reads it, and it is the
-                    # largest field. One of these exists per candidate for the
-                    # whole pass - at 300,000 candidates the difference is
-                    # hundreds of megabytes on a box that has a few gigabytes
-                    # in total. `ext` is interned because a library has a
-                    # handful of distinct extensions and no reason to hold
-                    # 300,000 copies of ".mp4".
-                    info[row["id"]] = {
-                        "name": row["name"], "ext": sys.intern(row["ext"] or ""),
-                        "size": row["size"], "fuzzy": fz, "dhash": dh,
-                    }
-                if len(updates) >= BATCH or time.time() - saved >= SAVE_SECONDS:
-                    saved = time.time()
-                    self.db.executemany(
-                        "UPDATE files SET fuzzy=?, dhash=?, "
-                        "taken_at=COALESCE(?, taken_at) WHERE id=?", updates)
-                    self.db.cache_put_many(cached_rows)
-                    updates = []
-                    cached_rows = []
         finally:
             self.helpers.withdraw()
             if pool is not None:
@@ -1568,11 +1622,7 @@ class ScanEngine:
             # signatures that had already been paid for. For a video that is
             # three ffmpeg seeks each, and a resume computed them all again.
             try:
-                if updates:
-                    self.db.executemany(
-                        "UPDATE files SET fuzzy=?, dhash=?, "
-                        "taken_at=COALESCE(?, taken_at) WHERE id=?", updates)
-                self.db.cache_put_many(cached_rows)
+                save()
             except Exception:       # noqa: BLE001 - must not mask the real error
                 pass
 

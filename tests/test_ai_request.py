@@ -44,21 +44,21 @@ def check(label: str, ok: bool, detail: str = "") -> None:
 class FakeClient:
     """Records every request; answers with no suggestions, or raises."""
 
-    def __init__(self, fail=False):
+    def __init__(self, fail=None):
         self.requests = []
-        self.fail = fail
+        self.fail = fail                    # the error of the first request
         self.messages = SimpleNamespace(parse=self._parse)
         self.beta = SimpleNamespace(messages=SimpleNamespace(parse=self._parse))
 
     def _parse(self, **request):
         self.requests.append(request)
-        if self.fail:
-            raise RuntimeError("no network in this test")
+        if self.fail and len(self.requests) == 1:
+            raise self.fail
         return SimpleNamespace(stop_reason="end_turn",
                                parsed_output=SimpleNamespace(suggestions=[]))
 
 
-def run(db, scan_id, prefer, fail=False):
+def run(db, scan_id, prefer, fail=None):
     """One AI pass, in this thread. Returns the client that saw it."""
     config = {"keep_prefers": prefer, "ai_model": "claude-opus-5",
               "ai_effort": "high", "ai_batch_size": 12, "ai_max_groups": 300}
@@ -90,7 +90,7 @@ def main() -> int:
         scan = make_scan(db, [[
             (a, 5000, now, now - 5 * year),
             (b, 5000, now - 2 * year),
-        ]])
+        ]], kind="near", similarity=95.0)
 
         print("\nthe setting reaches the request")
         for prefer, expected in (("oldest", "oldest"), ("newest", "newest"),
@@ -129,9 +129,18 @@ def main() -> int:
 
         print("\na failed batch falls back to the rules with the same setting")
         for prefer, kept in (("oldest", a), ("newest", b)):
-            run(db, scan, prefer, fail=True)
+            run(db, scan, prefer, fail=RuntimeError("no network in this test"))
             v = verdicts_of(db, scan)
             check("%s keeps the right copy" % prefer, v.get(kept) == "keep", str(v))
+
+        print("\na request is sent again only if it was not understood")
+        rejected, busy = RuntimeError("bad request"), RuntimeError("rate limit")
+        rejected.status_code, busy.status_code = 400, 429
+        for error, sent in ((TimeoutError("timed out"), 1), (busy, 1),
+                            (ValueError("answer cut off"), 1), (rejected, 2),
+                            (TypeError("unexpected keyword 'fallbacks'"), 2)):
+            n = len(run(db, scan, "oldest", fail=error).requests)
+            check("%s: %d request(s)" % (error, sent), n == sent, str(n))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

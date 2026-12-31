@@ -20,6 +20,17 @@ TRASH_DIRNAME = ".dupfinder-trash"
 SIMULATED_PREFIX = "simulate:"
 
 
+def _as_scanned(row) -> str | None:
+    """None while the file is the one the scan saw, otherwise what happened."""
+    try:
+        st = os.stat(row["path"])
+    except OSError:
+        return "is no longer there"
+    if st.st_size != row["size"] or abs(st.st_mtime - row["mtime"]) >= 0.001:
+        return "has changed since the scan"
+    return None
+
+
 def _unique(path: str) -> str:
     if not os.path.exists(path):
         return path
@@ -93,7 +104,7 @@ class ActionRunner:
 
         marks = ",".join("?" * len(file_ids))
         rows = self.db.query(
-            "SELECT id,scan_id,path,size,status FROM files WHERE id IN (%s)" % marks,
+            "SELECT id,scan_id,path,size,mtime,status FROM files WHERE id IN (%s)" % marks,
             tuple(file_ids),
         )
         wanted = set(file_ids)
@@ -124,6 +135,14 @@ class ActionRunner:
                 self.db.execute("UPDATE files SET status='missing' WHERE id=?", (fid,))
                 results["skipped"].append(
                     {"file_id": fid, "path": path, "message": "File no longer exists"})
+                continue
+            # What the scan said was about other bytes. The file may hold the
+            # only copy of something now.
+            changed = _as_scanned(row)
+            if changed:
+                results["skipped"].append(
+                    {"file_id": fid, "path": path,
+                     "message": "Kept: the file %s - scan again first" % changed})
                 continue
 
             try:
@@ -324,7 +343,12 @@ class ActionRunner:
         return dst
 
     def _survivor_check(self, rows) -> dict:
-        """Refuse any deletion that would empty a group of its last copy."""
+        """Refuse any deletion that would empty a group of its last copy.
+
+        A copy counts only if it is on the disk as the scan saw it. The index
+        does not know what was deleted or edited in File Station since, and
+        going by the index alone removed the one copy that was left.
+        """
         blocked = {}
         requested = {r["id"] for r in rows}
         group_ids = set()
@@ -335,20 +359,23 @@ class ActionRunner:
                 group_ids.add(g["group_id"])
         for gid in group_ids:
             members = self.db.query(
-                """SELECT f.id FROM group_members m JOIN files f ON f.id=m.file_id
+                """SELECT f.id, f.path, f.size, f.mtime
+                   FROM group_members m JOIN files f ON f.id=m.file_id
                    WHERE m.group_id=? AND f.status='present'""",
                 (gid,),
             )
-            present = [m["id"] for m in members]
-            if not present:
+            others = [m for m in members if m["id"] not in requested]
+            if any(_as_scanned(m) is None for m in others):
                 continue
-            remaining = [i for i in present if i not in requested]
-            if remaining:
+            # No other copy survives - keep the first that is really there.
+            keeper = next((m["id"] for m in members if m["id"] in requested
+                           and _as_scanned(m) is None), None)
+            if keeper is None:
                 continue
-            # Everything in this group was selected - keep the first one.
-            keeper = present[0]
             blocked[keeper] = (
                 "Kept: deleting it would remove the last copy in group #%d" % gid)
+            if others:
+                blocked[keeper] += " - the other one %s" % _as_scanned(others[0])
         return blocked
 
     def _log(self, row, action, src, dst, ok, message, dry_run=False):
@@ -376,6 +403,14 @@ class ActionRunner:
             tuple(action_ids),
         )
         for row in rows:
+            if row["action"] not in ("quarantine", "recycle"):
+                # Only these two put a file aside. The destination of a link is
+                # the twin it points at, and moving that away would take the
+                # surviving copy from its own folder.
+                results["failed"].append(
+                    {"action_id": row["id"],
+                     "message": "Nothing was moved aside, so there is nothing to restore"})
+                continue
             src, dst = row["dst_path"], row["src_path"]
             try:
                 if not os.path.isfile(src):

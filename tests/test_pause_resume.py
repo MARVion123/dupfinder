@@ -302,20 +302,18 @@ def main() -> int:
         db4.execute("DELETE FROM hash_cache")
         db4.execute("UPDATE files SET fuzzy=NULL WHERE scan_id=?", (s4,))
 
-        # Small chunks and a cancel on the second one: exactly one chunk is
-        # computed, and it is far short of BATCH, so nothing flushes inside
-        # the loop and only the final flush can save it.
+        # Small chunks and a cancel once a few files are through: far short of
+        # BATCH, so nothing flushes inside the loop and only the final flush
+        # can save them.
         saved_chunk = scanner_mod.FUZZY_CHUNK
         saved_abort = eng4._abort_if_cancelled
-        calls = {"n": 0}
 
-        def abort_on_second():
-            calls["n"] += 1
-            if calls["n"] >= 2:
+        def abort_after_a_few():
+            if eng4.status()["done"] >= 3:
                 raise Cancelled()
 
         scanner_mod.FUZZY_CHUNK = 4
-        eng4._abort_if_cancelled = abort_on_second
+        eng4._abort_if_cancelled = abort_after_a_few
         try:
             eng4._fuzzy_pass(s4, [], {"near_threshold": 70,
                                       "image_similarity": False})
