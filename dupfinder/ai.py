@@ -160,15 +160,19 @@ def age_bonus(when: float, oldest: float, newest: float, prefer: str) -> float:
     return AGE_WEIGHT * (position if prefer == "newest" else (1.0 - position))
 
 
-def copy_date(row) -> float:
+def copy_date(row, exact: bool) -> float:
     """When this copy came into being, for both engines.
 
     taken_at is read from EXIF or a video container and survives copying;
     mtime is the file's own timestamp and says only when it was last written,
     which copy tools set as they please. So the content date wins wherever it
     exists.
+
+    Except between identical files. They carry the same date inside, so it
+    separates nothing - and it is read from only one file of such a group,
+    which would set that one's content date against the others' timestamps.
     """
-    return row["taken_at"] or row["mtime"]
+    return (None if exact else row["taken_at"]) or row["mtime"]
 
 
 def heuristic_suggestions(db, scan_id: int, group_ids=None, prefer="oldest") -> int:
@@ -213,7 +217,8 @@ def heuristic_suggestions(db, scan_id: int, group_ids=None, prefer="oldest") -> 
         members = members_by_group.get(group["id"], [])
         if len(members) < 2:
             continue
-        when = {r["id"]: copy_date(r) for r in members}
+        exact = group["kind"] == "exact"
+        when = {r["id"]: copy_date(r, exact) for r in members}
         oldest, newest = min(when.values()), max(when.values())
         score = {r["id"]: (score_keep(r["path"], r["size"])
                            + age_bonus(when[r["id"]], oldest, newest, prefer))
@@ -230,7 +235,7 @@ def heuristic_suggestions(db, scan_id: int, group_ids=None, prefer="oldest") -> 
 
         wanted_end = newest if prefer == "newest" else oldest
         by_age = newest > oldest and when[keeper["id"]] == wanted_end
-        dated = any(r["taken_at"] for r in members)
+        dated = not exact and any(r["taken_at"] for r in members)
         if over_backup:
             keep_reason = ("The other copy is a backup - this one is kept even "
                            "though its name or folder looks worse.")
@@ -248,7 +253,6 @@ def heuristic_suggestions(db, scan_id: int, group_ids=None, prefer="oldest") -> 
                            "same date.")
 
         verdicts = {}
-        exact = group["kind"] == "exact"
         for row in ranked:
             if row["id"] == keeper["id"]:
                 verdicts[str(row["id"])] = {
@@ -513,6 +517,7 @@ class AIEngine:
             )
             if len(members) < 2:
                 continue
+            exact = group["kind"] == "exact"
             out.append({
                 "group_id": group["id"],
                 "kind": group["kind"],
@@ -525,8 +530,8 @@ class AIEngine:
                         "size_bytes": m["size"],
                         # To the second: copies made on the same day are
                         # common, and a bare day would make them look tied.
-                        "date": _stamp(copy_date(m)),
-                        "date_source": ("content" if m["taken_at"]
+                        "date": _stamp(copy_date(m, exact)),
+                        "date_source": ("content" if m["taken_at"] and not exact
                                         else "file_timestamp"),
                         "modified": _stamp(m["mtime"]),
                         "similarity_to_group": round(m["similarity"], 1),
@@ -590,7 +595,6 @@ class AIEngine:
             output_format=SuggestionBatch,
         )
 
-        response = None
         try:
             # Server-side refusal fallbacks keep the batch working even if a
             # safety classifier declines; drop back to the stable endpoint on
@@ -600,7 +604,14 @@ class AIEngine:
                 fallbacks="default",
                 **request,
             )
-        except Exception:
+        except Exception as exc:                        # noqa: BLE001
+            # Only where the call itself was not understood: an older SDK
+            # (AttributeError, TypeError) or an endpoint that turned the
+            # request down. After a timeout or an unusable answer the request
+            # may have been worked on already, and sending it again pays twice.
+            if not (isinstance(exc, (AttributeError, TypeError))
+                    or getattr(exc, "status_code", None) in (400, 404)):
+                raise
             response = client.messages.parse(**request)
 
         if getattr(response, "stop_reason", None) == "refusal":

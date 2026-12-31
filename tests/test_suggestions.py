@@ -249,11 +249,29 @@ def main() -> int:
         scan = make_scan(db, [[
             ("/volume1/media/a/img.jpg", 5000, now, now - 5 * JAHR),
             ("/volume1/media/b/img.jpg", 5000, now - 2 * JAHR, now - 2 * JAHR),
-        ]])
+        ]], kind="near", similarity=95.0)
         heuristic_suggestions(db, scan)
         v = verdicts_of(db, scan)
         check("the copy whose EXIF is oldest wins, despite a newer mtime",
               v.get("/volume1/media/a/img.jpg") == "keep", str(v))
+
+        print("\nbetween identical files the date inside says nothing")
+        # The near-duplicate pass reads it from one file of the group only.
+        # Whichever that was, the older file is the one to keep.
+        for first, second in ((None, now - 3 * JAHR - 60), (now - 3 * JAHR - 60, None)):
+            scan = make_scan(db, [[
+                ("/volume1/media/a/img.jpg", 5000, now, first),
+                ("/volume1/media/b/img.jpg", 5000, now - 3 * JAHR, second),
+            ]])
+            heuristic_suggestions(db, scan)
+            v = verdicts_of(db, scan)
+            check("the older file is kept, date read from %s"
+                  % ("the older" if second else "the newer"),
+                  v.get("/volume1/media/b/img.jpg") == "keep", str(v))
+            sent = ai.AIEngine(db, {"ai_max_groups": 9})._collect(scan, None)[0]
+            check("and the AI is told the same for both",
+                  {f["date_source"] for f in sent["files"]} == {"file_timestamp"},
+                  str(sent["files"]))
 
         print("\nthe preference can be turned around")
         scan = make_scan(db, [[
@@ -309,7 +327,7 @@ def main() -> int:
         scan = make_scan(db, [[
             ("/volume1/media/d1.jpg", 5000, now - 3 * JAHR, now - 3 * JAHR),
             ("/volume1/media/d2.jpg", 5000, now, now),
-        ]])
+        ]], kind="near", similarity=95.0)
         heuristic_suggestions(db, scan)
         row = db.one("SELECT verdicts FROM suggestions WHERE scan_id=?", (scan,))
         reasons = [x["reason"] for x in json.loads(row["verdicts"]).values()
