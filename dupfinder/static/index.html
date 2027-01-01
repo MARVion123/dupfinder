@@ -335,7 +335,8 @@
     <p class="muted hidden" id="folderNamesIntro"></p>
     <p class="muted" id="folderSharedIntro">Two hundred rows saying &ldquo;this clip is in two places&rdquo; are
     often one fact: two folders are the same folder twice. Pairs whose names mean
-    the same thing are listed first.</p>
+    the same thing are listed first, until you sort by a column.
+    <span id="folderSharedCount"></span></p>
     <label class="folder-depth" id="folderDepthRow">Compare at
       <select id="fFolderDepth">
         <option value="0">the folders themselves</option>
@@ -351,10 +352,10 @@
       <table class="grid" id="folderGrid">
         <thead>
           <tr>
-            <th>Folder pair</th>
-            <th class="num">Shared files</th>
-            <th class="num" title="How much of the smaller folder is also in the other one">Overlap</th>
-            <th class="num">Shared size</th>
+            <th class="sortable" data-sort="pair">Folder pair</th>
+            <th class="sortable num" data-sort="shared_files">Shared files</th>
+            <th class="sortable num" data-sort="overlap" title="How much of the smaller folder is also in the other one">Overlap</th>
+            <th class="sortable num" data-sort="shared_bytes">Shared size</th>
           </tr>
         </thead>
         <tbody id="folderBody"></tbody>

@@ -398,6 +398,10 @@ side have an identical copy on the other. Sub-folders are counted in. It is a
 listing: nothing is deleted or moved, and a click opens the shared files in the
 folder comparison.
 
+Both lists sort by a click on a column heading, and a second click turns the
+order round. The whole list is sorted before it is cut to the pairs shown.
+Opening the window again brings the usual order back.
+
 The additions are ignored at the start and the end of a name, whatever the
 case. A word has to stand on its own, so `Mastodo` stays `Mastodo`, while
 `Urlaub_TODO`, `Urlaub (todo)` and `UrlaubTODO` are all recognised. Which ones
@@ -822,7 +826,7 @@ touches nothing outside a temp directory.
 cd tests/ui
 npm install
 npx playwright install chromium
-npm test                 # 78 checks; screenshots land in tests/ui/screenshots/
+npm test                 # 83 checks; screenshots land in tests/ui/screenshots/
 ```
 
 It fails the run on any uncaught JS exception, `console.error`, or HTTP 4xx/5xx
@@ -836,6 +840,7 @@ python3 tests/test_spk.py             # builds the .spk and takes it apart again
 python3 tests/test_fuzzy_index.py     # the index finds what exhaustive comparison finds
 python3 tests/test_perceptual_compare.py # images and video: all compared, same answers
 python3 tests/test_folder_names.py    # "Urlaub" and "!Urlaub", and what they share
+python3 tests/test_folder_sort.py     # the folder pairs sort by what they show, before the cut
 python3 tests/test_found_at.py        # when a match was found, and every column sorts
 python3 tests/test_helper.py          # helper machines: same answers, no dependency
 python3 tests/test_video_signature.py # frame hashing, no ffmpeg needed

@@ -578,6 +578,56 @@ async function run() {
       namePairs.length === 2 && /!Urlaub · 1 file, 1 also/.test(namePairs[0])
       && /Leer TODO · 1 file, 0 also/.test(namePairs[1]), namePairs.join(" | "));
     await shot("12b-folder-names");
+
+    // Sort by every column, twice, and read the cells back. What the server
+    // does with long lists is in test_folder_sort.py.
+    const sortFolders = async (rows) => {
+      const wrong = [];
+      for (const [cell, key, first] of [[0, "pair", "asc"], [1, "shared_files", "desc"],
+        [2, "overlap", "desc"], [3, "shared_bytes", "desc"]]) {
+        for (const dir of first === "asc" ? ["asc", "desc"] : ["desc", "asc"]) {
+          const [response] = await Promise.all([
+            page.waitForResponse((r) => r.url().includes(`sort=${key}&dir=${dir}`)),
+            page.click(`#folderGrid th[data-sort="${key}"]`),
+          ]);
+          const { pairs } = await response.json();
+          await page.waitForTimeout(100);
+          const view = await page.evaluate(([sel, i]) => ({
+            cells: [...document.querySelectorAll(sel)].map((tr) => i
+              ? tr.cells[i].textContent.trim()
+              : tr.querySelector(".pairline").firstChild.textContent),
+            marked: [...document.querySelectorAll("#folderGrid th.sorted")].map(
+              (th) => th.dataset.sort + (th.classList.contains("asc") ? " asc" : " desc")),
+          }), [rows, cell]);
+          const values = pairs.map((p) => (cell ? p[key] : p.a.toLowerCase()));
+          const ordered = values.every((v, i) => !i
+            || (dir === "asc" ? values[i - 1] <= v : values[i - 1] >= v));
+          const shown = view.cells.length === pairs.length && (cell === 3
+            || view.cells.every((t, i) => (cell ? parseInt(t, 10) === values[i]
+              : t === pairs[i].a)));
+          if (!ordered || !shown || view.marked.join() !== `${key} ${dir}`) {
+            wrong.push(`${key} ${dir}: ${view.cells.join(", ")} [${view.marked}]`);
+          }
+        }
+      }
+      return wrong;
+    };
+    const mainMark = () => page.evaluate(() =>
+      [...document.querySelectorAll("#grid th.sorted")].map((th) => th.className).join());
+    const markBefore = await mainMark();
+    const namesWrong = await sortFolders("tr.name-pair");
+    step("every column of the similar names sorts both ways",
+      namesWrong.length === 0, namesWrong.join(" | "));
+    // Smallest shared size first, as the last click left it.
+    step("so the pair without a shared file is on top now",
+      /Leer TODO/.test(await page.locator("tr.name-pair >> nth=0").innerText()));
+    await shot("12c-folder-names-sorted");
+    await page.click("#modalFolders [data-close]");
+    await page.click("#btnFolders");
+    await page.waitForFunction(() =>
+      /Urlaub/.test((document.querySelector("tr.name-pair") || {}).textContent));
+    step("reopening the window brings the usual order back",
+      await page.locator("#folderGrid th.sorted").count() === 0);
     await page.click("tr.name-pair >> nth=1");
     step("a pair that shares nothing has nowhere to jump to",
       await page.locator("#modalFolders").isVisible());
@@ -598,6 +648,12 @@ async function run() {
     step("and switching back shows the shared-files view again",
       await page.locator("#folderDepthRow").isVisible()
       && await page.locator("tr.name-pair").count() === 0);
+    const sharedWrong = await sortFolders("#folderBody tr.folder-pair");
+    step("every column of the shared files sorts both ways",
+      sharedWrong.length === 0, sharedWrong.join(" | "));
+    await shot("12d-folders-sorted");
+    step("and the main table keeps its own order", await mainMark() === markBefore
+      && markBefore !== "", markBefore);
     await page.click("#modalFolders [data-close]");
 
     // 10. Dark mode + narrow viewport -----------------------------------
