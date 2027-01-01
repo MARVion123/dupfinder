@@ -690,7 +690,7 @@ The defaults that matter:
 | `verify_bytes` | `true` | Byte-for-byte proof of every match. |
 | `near_duplicates` | `true` | The fuzzy pass. Turn off for a pure exact-duplicate scan. |
 | `near_threshold` | `70` | Similarity cutoff for reporting a near pair. |
-| `fuzzy_max_bytes` | `4194304` | Bytes read per file for the fuzzy hash; `0` reads every file in full. CTPH is pure Python at ~2.5 MiB/s, so this single number decides whether a scan over films takes minutes or hours. Measured on ten films present twice in different containers: every pair is still found at 1 MiB, because a remux shares its payload from just past the header onward. Halve it to halve the time. Exact duplicates go through the full MD5 plus a byte-for-byte comparison and are unaffected. |
+| `fuzzy_max_bytes` | `2097152` | Bytes read from the middle of each file for the fuzzy hash; `0` reads every file in full. CTPH is pure Python at a few MiB/s, so this single number decides whether a scan over films takes minutes or hours. Measured on ten films present twice in different containers: every pair is still found at 1 MiB, because a remux shares its payload from just past the header onward. Halve it to halve the time. Exact duplicates go through the full MD5 plus a byte-for-byte comparison and are unaffected. |
 | `fuzzy_skip_exts` | *empty* | Extensions that skip the fuzzy pass entirely. Worth filling in with your video extensions if you have thousands of films and do not care about finding the same one in two containers. |
 | `quick_rescan` | `false` | Reuse the file list of any folder whose mtime has not moved since the last completed scan of that root. **Only for libraries where files are added and removed but never edited in place** — a folder's mtime does not change when the contents of a file inside it change, so an edited file would keep its old hash. Toggled per scan in the scan dialog, or set as the default in Settings. |
 | `folder_name_extras` | `["!", "TODO"]` | Additions ignored when looking for folders with nearly the same name. Takes effect without a new scan. |
@@ -822,11 +822,12 @@ touches nothing outside a temp directory.
 cd tests/ui
 npm install
 npx playwright install chromium
-npm test                 # 34 checks; screenshots land in tests/ui/screenshots/
+npm test                 # 78 checks; screenshots land in tests/ui/screenshots/
 ```
 
 It fails the run on any uncaught JS exception, `console.error`, or HTTP 4xx/5xx
-the page triggers, not just on a failed assertion.
+the page triggers, not just on a failed assertion. GitHub runs it on every push
+and pull request; when it fails, the screenshots are attached to the run.
 
 The DSM package has its own test, which needs nothing but Python:
 
@@ -841,7 +842,7 @@ python3 tests/test_video_signature.py # frame hashing, no ffmpeg needed
 python3 tools/check_docs.py           # do the docs still describe this repository?
 ```
 
-Both run on every push. `check_docs.py` exists because the product page lives
+All of these run on every push. `check_docs.py` exists because the product page lives
 in this repository and rots quietly while the code moves — it has happened
 twice already, once describing a package that could not be installed and once
 naming a build number in every install command. It catches the mechanical
