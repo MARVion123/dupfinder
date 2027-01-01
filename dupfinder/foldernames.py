@@ -18,6 +18,8 @@ import os
 import re
 import unicodedata
 
+from .db import sort_name
+
 # What may stand between a name and the thing added to it.
 _GLUE = " _-.,:;+"
 
@@ -101,13 +103,36 @@ def _ancestors(parent: str, root: str):
         parent = above
 
 
-def similar_folders(db, scan_id: int, extras, limit: int = 300) -> dict:
+# What the columns of the `Folders` window sort by: the number in the cell.
+PAIR_COLUMNS = ("pair", "shared_files", "overlap", "shared_bytes")
+
+
+def first_pairs(pairs, limit: int, column: str, descending: bool) -> list[dict]:
+    """The `limit` folder pairs that come first when sorted by a column.
+
+    The cut has to follow the sorting. Sorting only the rows on screen would
+    call the pair with the most files of the sixty largest "the most files".
+    """
+    if column == "pair":
+        pick = heapq.nlargest if descending else heapq.nsmallest
+        return pick(limit, pairs, key=lambda p: (
+            sort_name(p["a"]), sort_name(p["b"]), p["a"], p["b"]))
+    sign = -1 if descending else 1
+    return heapq.nsmallest(limit, pairs, key=lambda p: (
+        sign * p[column], -p["shared_bytes"], p["a"], p["b"]))
+
+
+def similar_folders(db, scan_id: int, extras, limit: int = 300,
+                    column: str | None = None, descending: bool = True) -> dict:
     """Pairs of folders in one scan with the same name apart from extras.
 
     Both sides are counted with everything below them. `a_shared` is how many
     files under `a` have a byte-identical copy under `b`, and `b_shared` the
     other way round; they differ when one side holds a file twice. Files that
     were deleted, quarantined or have vanished since are not counted.
+
+    Without a column the largest shared size comes first, and among equals the
+    pairs that lie side by side.
     """
     scan = db.one("SELECT root, state FROM scans WHERE id=?", (scan_id,))
     if scan is None:
@@ -187,15 +212,19 @@ def similar_folders(db, scan_id: int, extras, limit: int = 300) -> dict:
             "a": a, "b": b,
             "a_files": a_files, "b_files": b_files,
             "a_shared": a_shared, "b_shared": b_shared,
+            "shared_files": min(a_shared, b_shared),
             "shared_bytes": sum(sizes[g] * min(in_a[g], in_b[g]) for g in common),
             # Of the smaller folder, rounded down: 100% has to mean all of it.
             "overlap": shared * 100 // smaller if smaller else 0,
             "same_place": os.path.dirname(a) == os.path.dirname(b),
         }
 
-    pairs = heapq.nsmallest(
-        limit, (describe(a, b) for a, b in candidates),
-        key=lambda p: (-p["shared_bytes"], not p["same_place"], p["a"], p["b"]))
+    described = (describe(a, b) for a, b in candidates)
+    if column:
+        pairs = first_pairs(described, limit, column, descending)
+    else:
+        pairs = heapq.nsmallest(limit, described, key=lambda p: (
+            -p["shared_bytes"], not p["same_place"], p["a"], p["b"]))
     return {"pairs": pairs, "total": len(candidates),
             # Until the scan is through, a zero may only mean "not yet".
             "complete": scan["state"] == "done"}

@@ -380,11 +380,15 @@
     $("btnPrev").disabled = state.offset === 0;
     $("btnNext").disabled = state.offset + state.limit >= state.total;
 
-    document.querySelectorAll("th.sortable").forEach(function (th) {
-      th.classList.toggle("sorted", th.dataset.sort === state.sort);
-      th.classList.toggle("asc", th.dataset.sort === state.sort && state.dir === "asc");
-    });
+    markSorted("#grid", state.sort, state.dir);
     renderActionBar();
+  }
+
+  function markSorted(grid, sort, dir) {
+    document.querySelectorAll(grid + " th.sortable").forEach(function (th) {
+      th.classList.toggle("sorted", th.dataset.sort === sort);
+      th.classList.toggle("asc", th.dataset.sort === sort && dir === "asc");
+    });
   }
 
   // The preview is a plain <img>, so the browser fetches it itself and the
@@ -558,7 +562,7 @@
       }
     });
 
-    document.querySelectorAll("th.sortable").forEach(function (th) {
+    document.querySelectorAll("#grid th.sortable").forEach(function (th) {
       th.addEventListener("click", function () {
         var key = th.dataset.sort;
         if (state.sort === key) state.dir = state.dir === "desc" ? "asc" : "desc";
@@ -777,7 +781,19 @@
     $("btnSettings").addEventListener("click", openSettings);
     $("btnSaveSettings").addEventListener("click", saveSettings);
     $("btnClearDb").addEventListener("click", clearDatabase);
-    $("btnFolders").addEventListener("click", openFolders);
+    $("btnFolders").addEventListener("click", function () {
+      // Each visit starts in the usual order, which no column stands for.
+      state.folderSort = ""; state.folderDir = "desc";
+      openFolders();
+    });
+    document.querySelectorAll("#folderGrid th.sortable").forEach(function (th) {
+      th.addEventListener("click", function () {
+        var key = th.dataset.sort;
+        if (state.folderSort === key) state.folderDir = state.folderDir === "desc" ? "asc" : "desc";
+        else { state.folderSort = key; state.folderDir = key === "pair" ? "asc" : "desc"; }
+        openFolders();
+      });
+    });
     $("btnLog").addEventListener("click", openLog);
     $("btnEmptyTrash").addEventListener("click", function () {
       confirmThen("Empty quarantine?",
@@ -797,15 +813,29 @@
     $("folderSharedIntro").classList.toggle("hidden", names);
     $("folderDepthRow").classList.toggle("hidden", names);
     $("folderNamesIntro").classList.toggle("hidden", !names);
+    markSorted("#folderGrid", state.folderSort, state.folderDir);
     if (names) openFolderNames();
     else openSharedFolders();
+  }
+
+  // Sorted by the server: it lists the first pairs only, and which ones those
+  // are depends on the column. An answer that a later click has overtaken is
+  // dropped, or the rows would not match the marked heading.
+  function loadFolders(url, show) {
+    var ask = state.folderAsk = (state.folderAsk || 0) + 1;
+    api(url + "&sort=" + (state.folderSort || "") + "&dir=" + (state.folderDir || "desc"))
+      .then(function (data) {
+        if (ask !== state.folderAsk) return;
+        show(data);
+        $("modalFolders").classList.remove("hidden");
+      }).catch(fail);
   }
 
   // Pairs like "Urlaub" and "!Urlaub". A listing: the way to act on one is the
   // folder comparison behind it, where every file goes through the usual
   // checks.
   function openFolderNames() {
-    api("/api/folders/names?scan_id=" + (state.scanId || "")).then(function (data) {
+    loadFolders("/api/folders/names?scan_id=" + (state.scanId || ""), function (data) {
       var pairs = data.pairs || [];
       var intro = ["The names differ only by an addition at the start or the end: "
         + ((data.extras || []).join(", ") || "none set") + ". Sub-folders are counted in."
@@ -834,19 +864,19 @@
         tr.innerHTML =
           '<td class="fpath">' + side(p.a, p.a_files, p.a_shared) + side(p.b, p.b_files, p.b_shared) +
             (p.same_place ? "" : '<div class="reason">in different places</div>') + "</td>" +
-          '<td class="num">' + fmtNum(Math.min(p.a_shared, p.b_shared)) + "</td>" +
+          '<td class="num">' + fmtNum(p.shared_files) + "</td>" +
           '<td class="num">' + p.overlap + "%</td>" +
           '<td class="num"><strong>' + fmtBytes(p.shared_bytes) + "</strong></td>";
         body.appendChild(tr);
       });
-      $("modalFolders").classList.remove("hidden");
-    }).catch(fail);
+    });
   }
 
   function openSharedFolders() {
     var depth = ($("fFolderDepth") || {}).value || "0";
-    api("/api/folders?scan_id=" + (state.scanId || "") + "&depth=" + depth)
-      .then(function (data) {
+    loadFolders("/api/folders?scan_id=" + (state.scanId || "") + "&depth=" + depth, function (data) {
+      $("folderSharedCount").textContent = data.total > data.pairs.length
+        ? "Showing " + fmtNum(data.pairs.length) + " of " + fmtNum(data.total) + " pairs." : "";
       var body = $("folderBody");
       body.innerHTML = "";
       if (!data.pairs || !data.pairs.length) {
@@ -868,8 +898,7 @@
           '<td class="num"><strong>' + fmtBytes(p.shared_bytes) + "</strong></td>";
         body.appendChild(tr);
       });
-      $("modalFolders").classList.remove("hidden");
-    }).catch(fail);
+    });
   }
 
   document.addEventListener("click", function (ev) {

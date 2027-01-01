@@ -20,7 +20,7 @@ from .actions import ActionRunner
 from .ai import AIEngine, heuristic_suggestions
 from .db import Database
 from .safety import UnsafePath, available_roots, check_allowed
-from .foldernames import similar_folders
+from .foldernames import PAIR_COLUMNS, first_pairs, similar_folders
 from .scanner import ScanEngine, folder_kinship
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -632,7 +632,7 @@ class App:
         """
         scan_id = self._latest_scan_id(query)
         if scan_id is None:
-            return {"pairs": [], "scan_id": None}
+            return {"pairs": [], "total": 0, "scan_id": None}
         limit = min(int((query.get("limit") or ["60"])[0] or 60), 300)
         # 0 = immediate parents, as before. Any depth rolls the pairs up that
         # many components, which is what turns "two libraries copied across"
@@ -641,38 +641,36 @@ class App:
             depth = max(0, int((query.get("depth") or ["0"])[0] or 0))
         except ValueError:
             depth = 0
-        # Rolling up after a LIMIT would aggregate a truncated sample and
-        # report numbers that are simply wrong, so the cut comes afterwards.
-        sql_limit = limit if depth == 0 else 20000
+        column, descending = self._folder_order(query)
 
-        rows = self.db.query(
-            """SELECT
-                 CASE WHEN fa.parent < fb.parent THEN fa.parent ELSE fb.parent END AS a,
-                 CASE WHEN fa.parent < fb.parent THEN fb.parent ELSE fa.parent END AS b,
-                 COUNT(*) AS shared_files,
-                 SUM(min(fa.size, fb.size)) AS shared_bytes
-               FROM group_members ma
-               JOIN group_members mb
-                 ON mb.group_id = ma.group_id AND mb.file_id > ma.file_id
-               JOIN files fa ON fa.id = ma.file_id
-               JOIN files fb ON fb.id = mb.file_id
-               JOIN groups g ON g.id = ma.group_id
-               WHERE g.scan_id = ? AND fa.parent <> fb.parent
-               GROUP BY a, b
-               ORDER BY shared_bytes DESC
-               LIMIT ?""",
-            (scan_id, sql_limit),
-        )
+        totals = {}
+        for r in self.db.query(
+                "SELECT parent, COUNT(*) c FROM files WHERE scan_id=? GROUP BY parent",
+                (scan_id,)):
+            key = truncate_path(r["parent"], depth) if depth else r["parent"]
+            totals[key] = totals.get(key, 0) + r["c"]
 
-        totals = {r["parent"]: r["c"] for r in self.db.query(
-            "SELECT parent, COUNT(*) c FROM files WHERE scan_id=? GROUP BY parent",
-            (scan_id,))}
-
-        if depth:
-            rolled = {}
-            for row in rows:
-                a = truncate_path(row["a"], depth)
-                b = truncate_path(row["b"], depth)
+        # No LIMIT here: which pairs are shown depends on the column, and
+        # rolling up a truncated sample would report numbers that are simply
+        # wrong. Read row by row, so a long list is not held twice.
+        found = {}
+        for row in self.db.connect().execute(
+                """SELECT
+                     CASE WHEN fa.parent < fb.parent THEN fa.parent ELSE fb.parent END AS a,
+                     CASE WHEN fa.parent < fb.parent THEN fb.parent ELSE fa.parent END AS b,
+                     COUNT(*) AS shared_files,
+                     SUM(min(fa.size, fb.size)) AS shared_bytes
+                   FROM group_members ma
+                   JOIN group_members mb
+                     ON mb.group_id = ma.group_id AND mb.file_id > ma.file_id
+                   JOIN files fa ON fa.id = ma.file_id
+                   JOIN files fb ON fb.id = mb.file_id
+                   JOIN groups g ON g.id = ma.group_id
+                   WHERE g.scan_id = ? AND fa.parent <> fb.parent
+                   GROUP BY a, b""", (scan_id,)):
+            a, b = row["a"], row["b"]
+            if depth:
+                a, b = truncate_path(a, depth), truncate_path(b, depth)
                 # Both sides landing on the same ancestor means the duplicates
                 # live inside one tree, which is the question the main grid
                 # already answers - not a pair of folders.
@@ -680,38 +678,38 @@ class App:
                     continue
                 if a > b:
                     a, b = b, a
-                acc = rolled.setdefault((a, b), {"shared_files": 0, "shared_bytes": 0})
-                acc["shared_files"] += row["shared_files"]
-                acc["shared_bytes"] += row["shared_bytes"] or 0
-            rows = [dict(a=a, b=b, **v) for (a, b), v in rolled.items()]
-            rows.sort(key=lambda r: r["shared_bytes"], reverse=True)
-            rows = rows[:limit]
+            files, size = found.get((a, b), (0, 0))
+            found[a, b] = (files + row["shared_files"],
+                           size + (row["shared_bytes"] or 0))
 
-            folded = {}
-            for parent, count in totals.items():
-                key = truncate_path(parent, depth)
-                folded[key] = folded.get(key, 0) + count
-            totals = folded
-
-        pairs = []
-        for row in rows:
-            a, b = row["a"], row["b"]
-            related, why = folder_kinship(a, b)
+        def describe(a, b, files, size):
             smaller = min(totals.get(a, 0), totals.get(b, 0)) or 1
-            pairs.append({
+            return {
                 "a": a, "b": b,
                 "a_files": totals.get(a, 0), "b_files": totals.get(b, 0),
-                "shared_files": row["shared_files"],
-                "shared_bytes": row["shared_bytes"] or 0,
+                "shared_files": files, "shared_bytes": size,
                 # How much of the smaller folder is already in the larger one.
                 # 100% means one folder is contained in the other.
-                "overlap": round(min(row["shared_files"] / smaller, 1.0) * 100),
-                "related": related, "why": why,
-            })
-        # Name kinship first: those are one folder that got split, which is a
-        # different problem from two folders that happen to share files.
-        pairs.sort(key=lambda p: (p["related"], p["shared_bytes"]), reverse=True)
-        return {"pairs": pairs, "scan_id": scan_id}
+                "overlap": round(min(files / smaller, 1.0) * 100),
+            }
+
+        pairs = first_pairs((describe(a, b, *v) for (a, b), v in found.items()),
+                            limit, column or "shared_bytes", descending)
+        for p in pairs:
+            p["related"], p["why"] = folder_kinship(p["a"], p["b"])
+        if not column:
+            # Name kinship first: those are one folder that got split, which is
+            # a different problem from two folders that happen to share files.
+            pairs.sort(key=lambda p: not p["related"])
+        return {"pairs": pairs, "total": len(found), "scan_id": scan_id}
+
+    @staticmethod
+    def _folder_order(query):
+        """(column, descending) as asked for; no column means the usual order."""
+        column = (query.get("sort") or [""])[0]
+        if column not in PAIR_COLUMNS:
+            return None, True
+        return column, (query.get("dir") or ["desc"])[0].lower() != "asc"
 
     def api_folder_names(self, query):
         """Pairs of folders whose names differ only by an added "!" or "TODO"."""
@@ -719,7 +717,9 @@ class App:
         if scan_id is None:
             return {"pairs": [], "total": 0, "complete": True, "scan_id": None}
         extras = self.config["folder_name_extras"]
-        found = similar_folders(self.db, scan_id, extras)
+        column, descending = self._folder_order(query)
+        found = similar_folders(self.db, scan_id, extras,
+                                column=column, descending=descending)
         return dict(found, scan_id=scan_id, extras=extras)
 
     def api_thumb(self, query):

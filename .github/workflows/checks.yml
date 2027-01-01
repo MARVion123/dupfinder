@@ -43,6 +43,9 @@ jobs:
       - name: Folders whose names differ only by an addition
         run: python3 tests/test_folder_names.py
 
+      - name: Sorting the folder pairs, before the list is cut
+        run: python3 tests/test_folder_sort.py
+
       - name: Date found and sorting
         run: python3 tests/test_found_at.py
 
