@@ -135,3 +135,40 @@ jobs:
           else
             echo "Nothing to flag."
           fi
+
+  browser:
+    # A job of its own, so it runs beside the others instead of after them.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Pillow, for the photos the test looks at
+        # Without it the preview steps report "skipped" and still pass.
+        run: python -m pip install --quiet pillow
+
+      - name: Playwright and its browser
+        working-directory: tests/ui
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: The real interface, driven in a browser
+        working-directory: tests/ui
+        run: npm test
+
+      - name: What the page looked like when it failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-screenshots
+          path: tests/ui/screenshots/
+          if-no-files-found: ignore
