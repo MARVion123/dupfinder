@@ -175,6 +175,20 @@ CREATE TABLE IF NOT EXISTS match_seen (
     found_at REAL NOT NULL,
     PRIMARY KEY (kind, path)
 ) WITHOUT ROWID;
+
+-- How far the comparison of all pictures (or videos) of a scan has come. It
+-- runs for hours on a large library, and it is the one pass whose work is not
+-- already on disk as hashes. Written while it runs, dropped with the scan.
+CREATE TABLE IF NOT EXISTS compare_progress (
+    scan_id INTEGER NOT NULL,
+    kind    TEXT NOT NULL,
+    basis   TEXT NOT NULL,            -- digest of everything that was compared
+    done    INTEGER NOT NULL,
+    roots   BLOB NOT NULL,            -- who belongs together, per distinct hash
+    best    BLOB NOT NULL,            -- best score so far, per distinct hash
+    files   TEXT NOT NULL,            -- JSON: scores kept per file
+    PRIMARY KEY (scan_id, kind)
+);
 """
 
 
@@ -415,6 +429,9 @@ class Database:
                      (path, path))
 
     # -- housekeeping --------------------------------------------------
+    def drop_compare_progress(self, scan_id) -> None:
+        self.execute("DELETE FROM compare_progress WHERE scan_id=?", (scan_id,))
+
     def usage(self) -> dict:
         """Row counts per table, plus the size of the database on disk.
 
@@ -468,6 +485,7 @@ class Database:
             cur = self.execute("DELETE FROM files WHERE scan_id=?", (scan_id,))
             removed["files"] += cur.rowcount or 0
             self.execute("DELETE FROM dir_cache WHERE scan_id=?", (scan_id,))
+            self.drop_compare_progress(scan_id)
             self.execute("DELETE FROM scans WHERE id=?", (scan_id,))
             removed["scans"] += 1
 
@@ -510,7 +528,8 @@ class Database:
         holds someone else's files.
         """
         tables = ["group_members", "groups", "suggestions", "files",
-                  "dir_cache", "actions", "scans", "match_seen"]
+                  "dir_cache", "actions", "scans", "match_seen",
+                  "compare_progress"]
         if not keep_cache:
             tables += ["hash_cache", "verify_cache"]
 

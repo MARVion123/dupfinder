@@ -61,6 +61,9 @@ jobs:
       - name: Pausing a scan and carrying it on
         run: python3 tests/test_pause_resume.py
 
+      - name: A paused comparison carries on where it stopped
+        run: python3 tests/test_compare_resume.py
+
       - name: Finished work is saved, and only while it is still true
         run: python3 tests/test_saved_work.py
 

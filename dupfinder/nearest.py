@@ -113,12 +113,16 @@ def _within(value, tables, limit, full):
     return full ^ over
 
 
-def similar_pairs(values, frames, floor, tick=None):
+def similar_pairs(values, frames, floor, tick=None, skip=0):
     """Yield (i, j, score) for every pair scoring at least `floor`.
 
     `values` are distinct integers of `frames` * 64 bits. Every qualifying pair
     comes out exactly once, in no particular order. `tick(done, total)` is
     called for each hash measured, which is where a caller cancels or reports.
+
+    When it is called, every pair of the first `done` measurements has been
+    handed over. So that number, given back as `skip` with the same `values` in
+    the same order, carries on from there.
     """
     # The score is a mean of rounded percentages, the filter below counts bits.
     # Rounding happens twice and can lift a score by half a point each time, so
@@ -143,6 +147,11 @@ def similar_pairs(values, frames, floor, tick=None):
 
     done = 0
     for start, lo, hi in spans:
+        if done + hi - start <= skip:
+            done += hi - start
+            continue
+        if done < skip:
+            start, done = start + skip - done, skip
         tables = _tables([values[i] for i in order[lo:hi]], bits)
         full = (1 << (hi - lo)) - 1
         for pos in range(start, hi):
