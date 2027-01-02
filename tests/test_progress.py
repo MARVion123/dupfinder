@@ -23,10 +23,12 @@ machine's answers are forgotten.
 from __future__ import annotations
 
 import os
+import random
 import shutil
 import sys
 import tempfile
 import time
+import types
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -138,6 +140,74 @@ def main() -> int:
         done = eng.status()["done"]
         check("a pass that hashes nothing still finishes its count",
               done == files, "%d counted, %d candidates" % (done, files))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    tmp = tempfile.mkdtemp(prefix="comparing-")
+    try:
+        print("")
+        print("comparing pictures moves the bar as well")
+        # It used to keep the last file read and a full bar. On 1.6 million
+        # pictures that stood still for hours and was taken for a hung scan.
+        cfg = Config(os.path.join(tmp, "data"))
+        eng = ScanEngine(Database(cfg.db_path), cfg)
+        count = 3000
+        rng = random.Random(1)
+        scan_id = eng.db.execute(
+            "INSERT INTO scans(root,options,state,started_at) "
+            "VALUES('/v','{}','running',0)").lastrowid
+        files, cache = [], []
+        for n in range(count):
+            path = "/v/%05d.jpg" % n
+            files.append((scan_id, path, "/v", path[3:], ".jpg", 90_000 + n, 1.0))
+            cache.append((path, 90_000 + n, 1.0, None, None, None,
+                          "%016x" % rng.getrandbits(64), None))
+        eng.db.executemany("INSERT INTO files(scan_id,path,parent,name,ext,size,"
+                           "mtime) VALUES(?,?,?,?,?,?,?)", files)
+        eng.db.cache_put_many(cache)
+        eng._set(scan_id=scan_id)
+
+        states = []
+        real_note = eng._log_note
+
+        def recording_note(message):
+            real_note(message)
+            if (message or "").startswith("comparing"):
+                states.append((message, eng.status()))
+
+        # What reading the last file leaves on screen.
+        real_keep = eng.db.cache_put_many
+
+        def last_file_read(rows):
+            eng._set(current="/v/last.jpg")
+            return real_keep(rows)
+
+        eng.db.cache_put_many = last_file_read
+        eng._log_note = recording_note
+        # A clock a second further on each time it is read, so that every
+        # report the pass can make is made.
+        real_time = scanner_mod.time
+        clock = iter(range(1, 10**9))
+        scanner_mod.time = types.SimpleNamespace(time=lambda: next(clock))
+        real_available = scanner_mod.hashing.pillow_available
+        scanner_mod.hashing.pillow_available = lambda: True
+        try:
+            eng._fuzzy_pass(scan_id, [], {"near_threshold": 70,
+                                          "image_similarity": True})
+        finally:
+            scanner_mod.time = real_time
+            scanner_mod.hashing.pillow_available = real_available
+
+        bar = [st["phase_progress"] for _m, st in states]
+        check("it starts at zero, not full", bar[:1] == [0.0], str(bar[:3]))
+        check("and then only rises", len(bar) > 5 and bar == sorted(set(bar)),
+              str(bar))
+        check("bar and text say the same",
+              all(m.endswith(" %.1f%%" % st["phase_progress"])
+                  for m, st in states), str([m for m, _s in states][:3]))
+        check("no file is named that is no longer being read",
+              all(st["current"] == "" for _m, st in states),
+              str({st["current"] for _m, st in states}))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
