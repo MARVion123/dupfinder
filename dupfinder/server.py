@@ -384,6 +384,7 @@ class App:
         if row is None:
             raise ApiError("No paused scan", 404)
         self.db.execute("UPDATE scans SET state='cancelled' WHERE id=?", (row["id"],))
+        self.db.drop_compare_progress(row["id"])
         return {"ok": True, "scan_id": row["id"]}
 
     def api_scan_resume(self, body):

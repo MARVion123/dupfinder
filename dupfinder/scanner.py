@@ -18,14 +18,17 @@ started again - the hash cache means a re-run only pays for what changed.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import random
 import re
+import sqlite3
 import sys
 import threading
 import time
 import traceback
+from array import array
 from collections import defaultdict
 
 from . import hashing, nearest
@@ -48,6 +51,10 @@ PERCEPTUAL_WEIGHT = 8
 # not enough: 400 films are hours of reading, and a power cut or a stopped
 # service gets no chance to save what is still in memory.
 SAVE_SECONDS = 15
+
+# The same for the comparison of all pictures or videos. One save is about five
+# bytes per picture, so 8 MB for 1.6 million of them.
+COMPARE_SAVE_SECONDS = 60
 
 
 def _cpu_count() -> int:
@@ -191,6 +198,74 @@ class _UnionFind:
         for node in list(self.parent):
             out[self.find(node)].append(node)
         return out
+
+
+class _ComparePosition:
+    """Where the comparison of one kind of file stands, and what it has found.
+
+    Found pairs are not listed - there can be billions. What the pass needs of
+    them is who belongs together and the best score of each hash, and that is
+    five bytes per hash however many pairs there were.
+
+    It is carried on only if the same hashes are compared in the same way. A
+    picture added or removed in between shifts every position, and the
+    comparison starts over.
+    """
+
+    def __init__(self, db, scan_id, kind, values, files, frames, floor, links):
+        self.db, self.key = db, (scan_id, kind)
+        self.links = links
+        self.done = 0
+        self.best = bytearray(len(values))
+        self.roots = array("I", range(len(values)))
+        # The few files that have a byte-hash match too. Their score depends on
+        # who the partners are, so with any of them around those count as well.
+        self.special = [f for ids in files for f in ids if f in links.partners]
+        digest = hashlib.sha256(repr(
+            (1, nearest.BLOCK, frames, floor, len(values))).encode())
+        for chunk in _chunks(values, 10000):
+            digest.update(b"".join([v.to_bytes(frames * 8, "big") for v in chunk]))
+        if self.special:
+            digest.update(repr((files, [
+                (f, sorted(links.partners[f])) for f in self.special])).encode())
+        self.basis = digest.hexdigest()
+
+    def load(self):
+        row = self.db.one(
+            "SELECT * FROM compare_progress WHERE scan_id=? AND kind=?", self.key)
+        if (not row or row["basis"] != self.basis
+                or len(row["best"]) != len(self.best)
+                or len(row["roots"]) != len(self.roots) * self.roots.itemsize):
+            return
+        self.done = row["done"]
+        self.best = bytearray(row["best"])
+        self.roots = array("I", row["roots"])
+        for fid, score in json.loads(row["files"]):
+            self.links.raise_best(fid, score)
+
+    def save(self, done):
+        """Never raises: a position that cannot be written costs time later,
+        and that is no reason to lose the scan now."""
+        try:
+            self.db.execute(
+                "INSERT OR REPLACE INTO compare_progress"
+                "(scan_id,kind,basis,done,roots,best,files) VALUES(?,?,?,?,?,?,?)",
+                self.key + (self.basis, done, self.roots.tobytes(),
+                            bytes(self.best), json.dumps(
+                                [(f, self.links.best[f]) for f in self.special])))
+        except sqlite3.Error:
+            self.db.connect().rollback()
+
+    def find(self, i):
+        roots = self.roots
+        while roots[i] != i:
+            roots[i] = i = roots[roots[i]]
+        return i
+
+    def join(self, i, j):
+        i, j = self.find(i), self.find(j)
+        if i != j:
+            self.roots[j] = i
 
 
 class _Links:
@@ -495,6 +570,10 @@ class ScanEngine:
         so a second pass over the same scan would otherwise report every
         duplicate twice. They are rebuilt within the same run, from data that
         never left the database.
+
+        The comparison of all pictures with each other is the exception: it
+        takes hours on a large library and leaves no hashes behind. It saves
+        its own position, see _ComparePosition.
         """
         if self.is_running():
             raise RuntimeError("A scan is already running")
@@ -849,6 +928,8 @@ class ScanEngine:
              st["files_hashed"], st["bytes_hashed"], st["groups_found"],
              st["wasted_bytes"], scan_id),
         )
+        if state != "paused":
+            self.db.drop_compare_progress(scan_id)
         self._set(state=state, finished_at=time.time(), current="")
 
     # ---- phase 1: walk ----------------------------------------------
@@ -1787,12 +1868,19 @@ class ScanEngine:
                                    by_value, frames, floor, links)
 
     def _link_similar(self, what, by_value, frames, floor, links):
-        values = list(by_value)
-        files = list(by_value.values())
+        # In a fixed order, because a saved position means nothing without one.
+        # The files arrive in whatever order the workers finished them.
+        values = sorted(by_value)
+        files = [sorted(by_value[value]) for value in values]
         # Almost no file has a byte-hash match as well. The ones that do keep
         # that score for the pair, so they need a look at who the partner was.
         both = [[f for f in ids if f in links.partners] for ids in files]
-        best = [0] * len(values)
+        scan_id = self._status["scan_id"]
+        position = _ComparePosition(self.db, scan_id, what, values, files,
+                                    frames, floor, links)
+        if scan_id is not None:
+            position.load()
+        best = position.best
 
         def meet(i, j, score):
             for fid in both[i]:
@@ -1810,23 +1898,38 @@ class ScanEngine:
                 meet(i, i, 100)
 
         note = self.status().get("note")
-        shown = time.time()
+        shown = None
+        saved = time.time()
+        end = None
 
         def tick(done, total):
-            nonlocal shown
+            nonlocal shown, saved, end
+            end = total
+            if self._cancel.is_set() and self._paused and scan_id is not None:
+                position.save(done)
             self._abort_if_cancelled()
-            if not done or (not done % 256 and time.time() - shown >= 1):
+            if shown is None or (not done % 256 and time.time() - shown >= 1):
                 shown = time.time()
+                if scan_id is not None and shown - saved >= COMPARE_SAVE_SECONDS:
+                    saved = shown
+                    position.save(done)
                 self._set(todo=total, done=done)
                 # One decimal: a whole percent can take minutes.
                 self._log_note("comparing {:,} {}: {:.1f}%".format(
                     len(values), what, 100.0 * done / total))
 
-        for i, j, score in nearest.similar_pairs(values, frames, floor, tick):
-            links.join(files[i][0], files[j][0])
+        for i, j, score in nearest.similar_pairs(values, frames, floor, tick,
+                                                 position.done):
+            position.join(i, j)
             meet(i, j, score)
             meet(j, i, score)
+        if end is not None and scan_id is not None:
+            position.save(end)      # the videos may still be to come
 
+        for i, ids in enumerate(files):
+            root = position.find(i)
+            if root != i:
+                links.join(files[root][0], ids[0])
         for i, score in enumerate(best):
             if score:
                 for fid in files[i]:

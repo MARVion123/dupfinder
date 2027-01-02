@@ -217,6 +217,13 @@ all of it. What a resume actually costs is one more pass over the directory
 tree and the arithmetic of grouping — minutes, against the hours the hashing
 took.
 
+The comparison of all images and videos is the exception. It leaves no hashes
+behind and takes hours on a very large library, so it saves its own position:
+on a pause, and once a minute while it runs. A resume carries on from there.
+That holds only for the same set of images: if some were added or removed in
+the meantime, their comparison starts over, and the videos keep theirs.
+Up to build 0038 a pause always sent it back to zero.
+
 Hashes reach the disk as they are computed, in batches of 400 or every fifteen
 seconds, whichever comes first, and the database runs in WAL mode. A pause or
 a cancel writes out the batch in progress on the way down; a power cut costs
@@ -839,6 +846,7 @@ The DSM package has its own test, which needs nothing but Python:
 python3 tests/test_spk.py             # builds the .spk and takes it apart again
 python3 tests/test_fuzzy_index.py     # the index finds what exhaustive comparison finds
 python3 tests/test_perceptual_compare.py # images and video: all compared, same answers
+python3 tests/test_compare_resume.py  # a paused comparison carries on, with the same result
 python3 tests/test_folder_names.py    # "Urlaub" and "!Urlaub", and what they share
 python3 tests/test_folder_sort.py     # the folder pairs sort by what they show, before the cut
 python3 tests/test_found_at.py        # when a match was found, and every column sorts
