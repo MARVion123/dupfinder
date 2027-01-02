@@ -1634,6 +1634,10 @@ class ScanEngine:
             except Exception:       # noqa: BLE001 - must not mask the real error
                 pass
 
+        # Reading is over, comparing starts. Left alone, the screen kept the last
+        # file read and a full bar through all of it, which on 1.6 million
+        # pictures is hours of looking hung.
+        self._set(current="", todo=0)
         pairs = {}
         self._compare_fuzzy_buckets(info, threshold, pairs)
         links = _Links(pairs)
@@ -1811,9 +1815,11 @@ class ScanEngine:
         def tick(done, total):
             nonlocal shown
             self._abort_if_cancelled()
-            if not done % 256 and time.time() - shown >= 1:
+            if not done or (not done % 256 and time.time() - shown >= 1):
                 shown = time.time()
-                self._log_note("comparing {:,} {}: {:.0f}%".format(
+                self._set(todo=total, done=done)
+                # One decimal: a whole percent can take minutes.
+                self._log_note("comparing {:,} {}: {:.1f}%".format(
                     len(values), what, 100.0 * done / total))
 
         for i, j, score in nearest.similar_pairs(values, frames, floor, tick):
@@ -1826,6 +1832,7 @@ class ScanEngine:
                 for fid in files[i]:
                     if fid not in links.partners:
                         links.raise_best(fid, score)
+        self._set(todo=0)
         self._log_note(note)
 
     def _pair_score(self, a, b) -> int:
